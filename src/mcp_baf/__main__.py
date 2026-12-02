@@ -158,6 +158,9 @@ def _run_install(args) -> None:
 
 
 def main() -> None:
+    # Кэш, индексы и журналы (включая ротированный audit.log из mcp-baf-audit)
+    # создаются только для владельца: 0600/0700. На Windows права задаёт ACL.
+    os.umask(0o077)
     args = parse_args()
     if args.dump_extensions is not None and not (args.install and args.dump):
         print("--dump-extensions requires --install and --dump", file=sys.stderr)
