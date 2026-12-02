@@ -90,13 +90,39 @@ def test_password_file_strips_trailing_newline_only(monkeypatch, tmp_path):
     secret.write_bytes(" p@ss \r\n".encode())
     monkeypatch.delenv("mcp_baf_PASSWORD", raising=False)
     monkeypatch.setenv("mcp_baf_PASSWORD_FILE", str(secret))
+    monkeypatch.setenv("mcp_baf_USER", "u")
     assert load_config(parse_args([])).password == " p@ss "
 
 
 def test_password_plain_env_and_empty_file_var(monkeypatch):
     monkeypatch.setenv("mcp_baf_PASSWORD", "plain")
     monkeypatch.setenv("mcp_baf_PASSWORD_FILE", "")
+    monkeypatch.setenv("mcp_baf_USER", "u")
     assert load_config(parse_args([])).password == "plain"
+
+
+def test_password_without_user_is_error(monkeypatch):
+    monkeypatch.delenv("mcp_baf_USER", raising=False)
+    with pytest.raises(ConfigError, match="без логіна"):
+        load_config(parse_args(["--password", "x"]))
+
+
+@pytest.mark.parametrize("base", ["srv:8080/hs/mcp-baf", "ftp://srv/hs", "http:///hs"])
+def test_base_without_http_scheme_is_error(base):
+    with pytest.raises(ConfigError, match="http\\(s\\)://"):
+        load_config(parse_args(["--base", base]))
+
+
+def test_require_tls_refuses_plain_http_to_remote(monkeypatch):
+    monkeypatch.delenv("mcp_baf_REQUIRE_TLS", raising=False)
+    with pytest.raises(ConfigError, match="--require-tls"):
+        load_config(parse_args(["--base", "http://10.0.0.5/hs/mcp-baf", "--require-tls"]))
+    monkeypatch.setenv("mcp_baf_REQUIRE_TLS", "1")
+    with pytest.raises(ConfigError, match="--require-tls"):
+        load_config(parse_args(["--base", "http://10.0.0.5/hs/mcp-baf"]))
+    # loopback и https проходят
+    load_config(parse_args(["--base", "http://127.0.0.1:8080/hs/mcp-baf"]))
+    load_config(parse_args(["--base", "https://10.0.0.5/hs/mcp-baf"]))
 
 
 def test_password_and_file_together_is_error(monkeypatch, tmp_path):

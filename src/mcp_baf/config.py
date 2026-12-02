@@ -24,6 +24,7 @@ DEFAULT_BASE_URL = "http://localhost:8080/hs/mcp-baf"
 TRANSPORTS = ("stdio", "https", "http")
 DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8001
+MIN_HTTP_TOKEN_LEN = 16
 
 # Лимит размера ответа 1С по умолчанию, в мебибайтах (MiB).
 # 128 MiB покрывает крупные базы с расширениями, оставаясь потолком против OOM.
@@ -103,6 +104,8 @@ class Config:
     # http — без TLS, только вместе с allow_insecure_http (двойной opt-in).
     transport: str = "stdio"
     allow_insecure_http: bool = False
+    # http:// к не-loopback 1С — отказ старта вместо предупреждения.
+    require_tls: bool = False
     http_host: str = DEFAULT_HTTP_HOST
     http_port: int = DEFAULT_HTTP_PORT
     # Разрешённые Host через запятую (включает защиту от DNS-rebinding). Пусто —
@@ -446,6 +449,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "Maintenance run: drop the flag afterwards.",
     )
     parser.add_argument(
+        "--require-tls", action="store_true",
+        help="Refuse to start when --base is http:// to a non-loopback host "
+             "(env mcp_baf_REQUIRE_TLS=1). Without it only a warning is printed.",
+    )
+    parser.add_argument(
         "--allow-insecure-http", action="store_true",
         help="Permit --transport http without TLS (env mcp_baf_ALLOW_INSECURE_HTTP=1).",
     )
@@ -495,11 +503,15 @@ def _version() -> str:
     return __version__
 
 
-def _warn_insecure_base(base_url: str) -> None:
-    """Предупреждение: Basic-auth к 1С по http:// не на loopback идёт открытым текстом."""
+def _warn_insecure_base(base_url: str, require_tls: bool = False) -> None:
+    """Basic-auth к 1С по http:// не на loopback идёт открытым текстом: предупреждение
+    или отказ (require_tls). URL без схемы http(s) — отказ: иначе проверка обходится."""
     parts = urlsplit(base_url)
-    host = (parts.hostname or "").lower()
-    if parts.scheme.lower() != "http" or host in ("localhost", "host.docker.internal"):
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        raise ConfigError(f"--base має бути http(s)://host/...: {base_url}")
+    host = parts.hostname.lower()
+    if scheme != "http" or host in ("localhost", "host.docker.internal"):
         return
     try:
         if ipaddress.ip_address(host).is_loopback:
@@ -508,6 +520,8 @@ def _warn_insecure_base(base_url: str) -> None:
         pass
     msg = (f"--base використовує http:// для не-loopback хоста {host}: "
            "Basic-auth креди та відповіді 1С передаються відкритим текстом")
+    if require_tls:
+        raise ConfigError(f"{msg} (--require-tls)")
     print(f"WARNING: {msg}", file=sys.stderr)
 
 
@@ -558,11 +572,15 @@ def load_config(args: argparse.Namespace) -> Config:
     # Креды в URL утекли бы в аудит server_start и в debug-логи httpx.
     if urlsplit(cfg.base_url).username is not None:
         raise ConfigError("не вказуйте логін/пароль у --base: використовуйте --user / --password")
-    _warn_insecure_base(cfg.base_url)
+    cfg.require_tls = args.require_tls or _env_bool("mcp_baf_REQUIRE_TLS")
+    _warn_insecure_base(cfg.base_url, cfg.require_tls)
     if args.user:
         cfg.user = args.user
     if args.password:
         cfg.password = args.password
+    if cfg.password and not cfg.user:
+        # httpx шлёт Basic-auth только при заданном логине: пароль молча пропал бы.
+        raise ConfigError("пароль задано без логіна: вкажіть --user / mcp_baf_USER")
     if args.dump:
         cfg.dump_dir = args.dump
     cfg.help_dir = args.help_dir or cfg.help_dir
@@ -661,5 +679,10 @@ def _check_transport(cfg: Config) -> None:
         )
     if not cfg.http_token.isascii():
         raise ConfigError("HTTP-токен должен содержать только ASCII-символы")
+    if cfg.http_token != cfg.http_token.strip() or len(cfg.http_token) < MIN_HTTP_TOKEN_LEN:
+        raise ConfigError(
+            f"HTTP-токен має бути не коротший за {MIN_HTTP_TOKEN_LEN} символів і без "
+            "пробілів по краях (згенеруйте: python -c \"import secrets; print(secrets.token_urlsafe(32))\")"
+        )
     if bool(cfg.tls_cert) != bool(cfg.tls_key):
         raise ConfigError("set both mcp_baf_TLS_CERT and mcp_baf_TLS_KEY, or neither")
