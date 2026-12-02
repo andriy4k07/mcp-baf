@@ -249,7 +249,7 @@ def format_techlog(res: TechlogResult, limit: int, mask: Callable[[Any], str] | 
         out.extend(["", f"### {title}: {len(rows)}"])
         for r in sorted(rows, key=lambda r: r["ts"])[:limit]:
             out.append(f"- {r['ts'].isoformat(timespec='seconds')} Usr={short(r['usr'])} "
-                       f"connectID={r['conn']} {detail(r)}")
+                       f"connectID={short(r['conn'])} {detail(r)}")
         if len(rows) > limit:
             out.append(f"- … показано {limit} из {len(rows)}")
 
