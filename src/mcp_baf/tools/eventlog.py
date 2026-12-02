@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -168,7 +169,8 @@ def format_event_log(r: dict[str, Any], mask_pii: bool = False) -> str:
         if isinstance(found, int) and found >= events_count:
             shown += f" из {found}"
         nxt = r.get("next_end_date")
-        if nxt:
+        # Значение уходит агенту как инструкция: принимаем только дату, не произвольный текст.
+        if isinstance(nxt, str) and re.fullmatch(r"[\dT:.\-]{8,32}", nxt):
             # 1С отдаёт последние записи периода: продолжение — более старые, через end_date.
             lines.append(
                 f"{shown}. Это не все записи: есть более ранние. Для продолжения вызовите "

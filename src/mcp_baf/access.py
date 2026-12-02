@@ -38,7 +38,8 @@ OFFLINE_TOOL, OFFLINE_ARG, OFFLINE_VALUE = "get_event_log", "source", "techlog"
 
 # reason из тела ошибки 1С: {"error": ..., "reason": "method_use_denied"}.
 # Клиент отдаёт тело как текст сообщения, поэтому код причины достаём из него.
-_REASON_RE = re.compile(r'"reason"\s*:\s*"([^"]+)"')
+# Коды 1С — snake_case: произвольный текст из тела в аудит/ToolError не пропускаем.
+_REASON_RE = re.compile(r'"reason"\s*:\s*"([a-z_]{1,64})"')
 
 
 def capabilities_failure_reason(exc: BaseException) -> str:

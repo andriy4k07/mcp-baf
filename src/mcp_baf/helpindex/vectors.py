@@ -23,6 +23,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Iterable
 
+from mcp_baf.fileperm import restrict_file
 from mcp_baf.dumpindex.vectors import (
     CHUNK_CHAR_BUDGET,
     EMBED_BATCH,
@@ -95,6 +96,7 @@ class HelpVectorStore:
     def _build(self, batches, should_stop) -> None:
         np = self._np
         db = sqlite3.connect(self._db_path, timeout=30, check_same_thread=False)
+        restrict_file(self._db_path)
         try:
             db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID")
             # Ключ — source страницы (<file>.hbk::<путь внутри>): он стабилен между

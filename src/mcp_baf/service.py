@@ -23,7 +23,7 @@ TASK_NAME = "mcp-baf"
 # Секреты, которые нельзя класть в .cmd открытым текстом.
 SECRET_ENV = ("mcp_baf_password", "mcp_baf_http_token", "mcp_baf_pii_key",
               "mcp_baf_db_password")
-SECRET_FLAGS = ("--http-token", "--pass", "--password")
+SECRET_FLAGS = ("--http-token", "--pass", "--password", "--db-password")
 
 
 def resolve_cache_dir(cache_dir: str = "") -> str:
@@ -377,8 +377,10 @@ def install_service(argv: list[str], cache_dir: str) -> int:
                           "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"],
                          capture_output=True, text=True, errors="replace")
     if acl.returncode:
-        print(f"Увага: не вдалося обмежити доступ до {cache_dir}: {acl.stdout}{acl.stderr}",
-              file=sys.stderr)
+        # Без ACL чужий користувач підмінить .cmd, який служба виконує від SYSTEM.
+        print(f"Помилка: не вдалося обмежити доступ до {cache_dir}: {acl.stdout}{acl.stderr}\n"
+              "Службу не створено.", file=sys.stderr)
+        return 1
     # shortcut: служба залежить від базового Python, з якого створено venv; якщо його
     # видалити чи оновити мажорно — повторіть --install-service.
     base_python = getattr(sys, "_base_executable", sys.executable)

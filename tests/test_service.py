@@ -87,6 +87,7 @@ def test_install_service_refuses_raw_secrets(tmp_path, monkeypatch):
     monkeypatch.delenv("mcp_baf_PASSWORD")
     assert service.install_service(["--http-token=abc"], str(tmp_path)) == 1
     assert service.install_service(["--pass", "abc"], str(tmp_path)) == 1
+    assert service.install_service(["--db-password=abc"], str(tmp_path)) == 1
     assert not calls
 
 
@@ -143,6 +144,15 @@ def test_install_service_schtasks(tmp_path, monkeypatch):
     assert creates[0] == ("/create", "/tn", "mcp-baf", "/sc", "onstart", "/ru", "SYSTEM",
                           "/rl", "HIGHEST", "/f", "/tr", f'"{cmd_path}"')
     assert sched[-1] == ("/run", "/tn", "mcp-baf")
+
+
+def test_install_service_aborts_when_icacls_fails(tmp_path, monkeypatch):
+    sched, runs = _fake_install(tmp_path, monkeypatch)
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: runs.append(argv) or
+                        SimpleNamespace(returncode=5, stdout="denied", stderr=""))
+    assert service.install_service(["--install-service"], str(tmp_path / "pd")) == 1
+    assert [r[0] for r in runs] == ["icacls"]
+    assert not [c for c in sched if c[0] == "/create"]
 
 
 def test_install_service_reuses_venv(tmp_path, monkeypatch):

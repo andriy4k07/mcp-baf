@@ -15,6 +15,9 @@ from mcp_baf import config
 from mcp_baf.tls import ensure_self_signed, self_signed_hosts
 
 
+TOKEN = "tok-0123456789abcdef"
+
+
 def _load(*argv):
     return config.load_config(config.parse_args(list(argv)))
 
@@ -25,23 +28,29 @@ def test_stdio_is_default_and_needs_no_token(monkeypatch):
 
 
 @pytest.mark.parametrize("argv, message", [
-    (["--transport", "http", "--http-token", "t"], "--allow-insecure-http"),
+    (["--transport", "http", "--http-token", TOKEN], "--allow-insecure-http"),
     (["--transport", "https"], "bearer token"),
-    (["--transport", "https", "--http-token", "t", "--tls-cert", "/c.pem"], "mcp_baf_TLS_KEY"),
+    (["--transport", "https", "--http-token", TOKEN, "--tls-cert", "/c.pem"], "mcp_baf_TLS_KEY"),
 ])
 def test_network_transport_guards(argv, message):
     with pytest.raises(config.ConfigError, match=message):
         _load(*argv)
 
 
+@pytest.mark.parametrize("token", ["short-token", " " * 20, f" {TOKEN}"])
+def test_weak_http_token_rejected(token):
+    with pytest.raises(config.ConfigError, match="не коротший"):
+        _load("--transport", "https", "--http-token", token)
+
+
 def test_transport_options_from_env(monkeypatch):
     monkeypatch.setenv("mcp_baf_TRANSPORT", "http")
     monkeypatch.setenv("mcp_baf_ALLOW_INSECURE_HTTP", "1")
-    monkeypatch.setenv("mcp_baf_HTTP_TOKEN", "tok")
+    monkeypatch.setenv("mcp_baf_HTTP_TOKEN", TOKEN)
     monkeypatch.setenv("mcp_baf_HTTP_PORT", "9100")
     cfg = _load()
     assert (cfg.transport, cfg.allow_insecure_http, cfg.http_token, cfg.http_port) == (
-        "http", True, "tok", 9100)
+        "http", True, TOKEN, 9100)
 
 
 def test_self_signed_ca_verifies_strictly(tmp_path):
@@ -98,7 +107,7 @@ def test_https_server_end_to_end(tmp_path):
     proc = subprocess.Popen(
         [sys.executable, "-m", "mcp_baf", "--base", "http://127.0.0.1:9/hs/mcp-baf",
          "--cache-dir", str(tmp_path), "--quiet", "--transport", "https",
-         "--http-port", str(port), "--http-token", "tok"],
+         "--http-port", str(port), "--http-token", TOKEN],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, env=env,
     )
@@ -119,14 +128,14 @@ def test_https_server_end_to_end(tmp_path):
             time.sleep(0.2)
         assert denied.status_code == 401
         allowed = httpx.post(url, verify=verify, headers={
-            "Authorization": "Bearer tok", "Accept": "application/json, text/event-stream"},
+            "Authorization": f"Bearer {TOKEN}", "Accept": "application/json, text/event-stream"},
             json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "t", "version": "0"}}})
         assert allowed.status_code == 200, allowed.text
 
         def rpc(payload, session=None):
-            headers = {"Authorization": "Bearer tok", "Accept": "application/json, text/event-stream"}
+            headers = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/json, text/event-stream"}
             if session:
                 headers["mcp-session-id"] = session
             resp = httpx.post(url, verify=verify, headers=headers, json=payload)

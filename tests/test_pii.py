@@ -657,3 +657,10 @@ def test_ukrainian_inn_columns_reported_in_masked_columns():
 ])
 def test_ukrainian_inn_inside_word_not_masked(column):
     assert mask_pii_result(_r([column], [["ТОВ Ромашка"]]))["rows"][0][0] == "ТОВ Ромашка"
+
+
+def test_phone_with_en_em_dash_masked_but_dates_kept():
+    from mcp_baf.pii import mask_pii_text
+
+    out = mask_pii_text("тел 067–123–45–67 або 067—123—45—67; дата 12.03.2026, арт. 067.123.45.67")
+    assert out.count("PII:") == 2 and "12.03.2026" in out and "067.123.45.67" in out
