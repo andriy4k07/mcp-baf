@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 
 import regex  # PyPI: поддерживает timeout= прямо внутри поиска (защита от ReDoS)
 
+from mcp_baf.fileperm import restrict_file
 from mcp_baf.dumpindex.cache import index_db_path, remove_stale, vectors_db_path
 from mcp_baf.dumpindex.dcs import extract_dcs_text, is_dcs_candidate, ROOT_PROBE, usage_pattern
 from mcp_baf.dumpindex.extroots import discover_extension_roots
@@ -497,6 +498,7 @@ class DumpIndex:
                 self._populate(db)
             finally:
                 db.close()
+            restrict_file(tmp_path)  # до os.replace: итоговый index.db сразу 0600
             if self._closed:  # close() уже отработал — не подменяем index.db
                 for suffix in ("", "-journal", "-wal", "-shm"):
                     with contextlib.suppress(OSError):

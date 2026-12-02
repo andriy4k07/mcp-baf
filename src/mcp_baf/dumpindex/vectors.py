@@ -29,6 +29,8 @@ from typing import NamedTuple
 
 import httpx
 
+from mcp_baf.fileperm import restrict_file
+
 logger = logging.getLogger("mcp_baf.dumpindex.vectors")
 
 # Лимит эмбеддера — 2048 токенов; ~3000 символов обычно влезают, редкие
@@ -254,6 +256,7 @@ class VectorIndex:
     def _build(self, batches, should_stop) -> None:
         np = self._np
         db = sqlite3.connect(self._db_path, timeout=30, check_same_thread=False)
+        restrict_file(self._db_path)
         try:
             db.execute("CREATE TABLE IF NOT EXISTS vec(h TEXT PRIMARY KEY, v BLOB) WITHOUT ROWID")
             chunks: list[Chunk] = []
