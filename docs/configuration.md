@@ -66,7 +66,8 @@
 
 | Прапор | Env var | За замовчуванням | Опис |
 |--------|---------|------------------|------|
-| `--base` | `mcp_baf_BASE_URL` | `http://localhost:8080/hs/mcp-baf` | URL HTTP-сервісу 1С. `http://` на не-loopback хост дає попередження на старті (Basic-auth іде відкритим текстом) |
+| `--base` | `mcp_baf_BASE_URL` | `http://localhost:8080/hs/mcp-baf` | URL HTTP-сервісу 1С, лише `http(s)://host/...` (інакше сервер не стартує). `http://` на не-loopback хост дає попередження на старті (Basic-auth іде відкритим текстом), з `--require-tls` — відмову старту |
+| `--require-tls` | `mcp_baf_REQUIRE_TLS` | вимкнено | Не стартувати, якщо `--base` — `http://` на не-loopback хост |
 | `--user` | `mcp_baf_USER` | — | Користувач HTTP-сервісу 1С |
 | `--pass` / `--password` | `mcp_baf_PASSWORD` (`_FILE`) | — | Пароль HTTP-сервісу 1С. Задавайте через env або `mcp_baf_PASSWORD_FILE` (шлях до файлу з паролем): CLI-прапор видно в `ps` |
 | `--max-response-size` | `mcp_baf_MAX_RESPONSE_SIZE` | `128` | Максимальний розмір відповіді 1С у мебібайтах (MiB) |
@@ -100,7 +101,7 @@
 | `--http-port` | `mcp_baf_HTTP_PORT` | `8001` | Порт прив'язки для `https`/`http` |
 | `--http-allowed-hosts` | `mcp_baf_HTTP_ALLOWED_HOSTS` | порожньо | Дозволені `Host` через кому (без порту — і голий `Host`, і будь-який порт: `mcp-baf` → `mcp-baf`, `mcp-baf:*`; з портом — точний); вмикає захист від DNS-rebinding і додає хости в SAN згенерованого сертифіката. Порожньо: типовий набір (`localhost`, `127.0.0.1`, `[::1]`, hostname) лише при loopback-bind (уся `127.0.0.0/8`, `::1`, `localhost`), інакше захист вимкнений |
 | `--disable-dns-rebinding` | `mcp_baf_HTTP_DISABLE_DNS_REBINDING` | вимкнено | Примусово вимкнути перевірку `Host`/`Origin` (захист від DNS-rebinding). Не рекомендується: вимкнення пише попередження в лог |
-| `--http-token` | `mcp_baf_HTTP_TOKEN` (`_FILE`) | — (**обов'язковий** для `https`/`http`) | Bearer-токен: кожен запит несе `Authorization: Bearer <токен>`, інакше `401`. Задавайте через env — CLI видно в `ps` |
+| `--http-token` | `mcp_baf_HTTP_TOKEN` (`_FILE`) | — (**обов'язковий** для `https`/`http`) | Bearer-токен: кожен запит несе `Authorization: Bearer <токен>`, інакше `401`. Щонайменше 16 символів, без пробілів по краях (`python -c "import secrets; print(secrets.token_urlsafe(32))"`). Задавайте через env — CLI видно в `ps` |
 | `--tls-cert` / `--tls-key` | `mcp_baf_TLS_CERT` / `mcp_baf_TLS_KEY` | — (згенерований CA) | Свій PEM-сертифікат і ключ для `https`, обидва або жоден. Якщо жоден — сервер генерує CA і серверний сертифікат у `<cache-dir>/tls/` (`ca.crt` — клієнтам; SAN: `localhost`, `127.0.0.1`, ім'я хоста, `--http-host`, `--http-allowed-hosts`). Лист перевипускається за 30 днів до `notAfter` тим самим CA (`ca.key`, 0600) — `ca.crt` при цьому не змінюється; так само лист перевипускається, якщо його SAN більше не покриває поточні хости (змінили `--http-host`/`--http-allowed-hosts`). Якщо CA сам прострочений або `ca.key` немає, будується новий комплект і клієнтам треба оновити `ca.crt` |
 
 **Docker.** У корені репо — `Dockerfile` і `docker-compose.yaml`:
@@ -169,7 +170,8 @@ CA: `docker compose cp mcp-baf:/data/tls/ca.crt .`.
 - **`--user` / `--pass`** (`mcp_baf_USER` / `mcp_baf_PASSWORD`) — обліковий
   запис 1С для базової автентифікації HTTP-сервісу. Якщо `--user` не заданий —
   запити йдуть без автентифікації (`OneCClient` додає `httpx.BasicAuth`, лише
-  якщо `config.user` непорожній).
+  якщо `config.user` непорожній). Пароль без `--user` — помилка конфігурації,
+  а не тихий запит без автентифікації.
 
 - **`--max-response-size`** (типово **128 MiB**) — верхня межа розміру
   відповіді 1С. Клієнт (`client.py`) читає відповідь потоково і рахує байти;
@@ -233,8 +235,9 @@ CA: `docker compose cp mcp-baf:/data/tls/ca.crt .`.
   вони доступні кожному, хто має токен MCP-сервера, і віддають увесь код
   конфігурації з локального індексу. Це свідоме рішення власника; токен
   дає доступ до всього, що лежить у вивантаженні. Файли кешу
-  (`index.db`, `vectors.db`, `server.log`, `audit.log`) створюються з
-  правами `0600` (POSIX).
+  (`index.db`, `vectors.db`, `server.log`, `audit.log` і його архіви, тимчасові
+  файли збірки) створюються з правами `0600`, каталоги — `0700` (POSIX, `umask 077`
+  процесу).
 - **`--reindex`** — форсує повну перебудову кешу індексу навіть якщо на диску
   вже є актуальний. Без нього кеш оновлюється інкрементально за mtime+size
   змінених файлів.
