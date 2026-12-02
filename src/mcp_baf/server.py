@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from mcp.server.caching import CacheHint
 from mcp.server.mcpserver import MCPServer
 
-from mcp_baf_audit import AuditLog
+from mcp_baf_audit import AuditLog, default_cache_dir
 from mcp_baf import __version__, prompts
 from mcp_baf.client import OneCClient
 from mcp_baf.access import AccessMCP
 from mcp_baf.helpindex import HelpIndex
 from mcp_baf.config import Config
+from mcp_baf.fileperm import ensure_private_file
 from mcp_baf.dumpindex import DumpIndex
 from mcp_baf.tools import (
     bsl_help,
@@ -90,6 +92,9 @@ async def _check_extension_version(client: OneCClient, audit: AuditLog) -> None:
 
 
 def create_server(config: Config) -> MCPServer:
+    # audit.log библиотека создаёт лениво с umask по умолчанию — заранее 0600.
+    # shortcut: ротированный новый audit.log получит режим библиотеки; закрывать в mcp-baf-audit.
+    ensure_private_file(os.path.join(config.cache_dir or default_cache_dir("mcp-baf"), "audit.log"))
     audit = AuditLog(
         config.cache_dir, config.audit_max_size_mib, config.audit_archives,
         service="mcp-baf",

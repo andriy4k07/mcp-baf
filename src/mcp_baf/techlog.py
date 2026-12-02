@@ -145,7 +145,8 @@ def _iter_events(path: str, hour: datetime, budget: list[int]):
                     yield cur
                 cur = None
                 mm, ss, us, dur, name = m.groups()
-                if name in TECHLOG_EVENTS:
+                # Битая тривалість/час (мм/сс ≥ 60, гігантська довжина) — рядок пропускаємо.
+                if name in TECHLOG_EVENTS and int(mm) < 60 and int(ss) < 60 and len(dur) <= 18:
                     ts = hour + timedelta(minutes=int(mm), seconds=int(ss), microseconds=int(us))
                     # Пропускаем «уровень,» — дальше пары prop=value.
                     rest = line[m.end():].split(",", 1)

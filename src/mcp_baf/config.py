@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import math
 import os
 import sys
@@ -244,6 +245,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="MCP server for 1C:Enterprise HTTP service",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=_SERVICE_HELP,
+        # Без аббревиатур: guard секретов в service.py сравнивает точные имена флагов.
+        allow_abbrev=False,
     )
     parser.add_argument("--base", default="", help="Base URL of 1C HTTP service")
     parser.add_argument("--user", default="", help="1C HTTP service user")
@@ -492,6 +495,22 @@ def _version() -> str:
     return __version__
 
 
+def _warn_insecure_base(base_url: str) -> None:
+    """Предупреждение: Basic-auth к 1С по http:// не на loopback идёт открытым текстом."""
+    parts = urlsplit(base_url)
+    host = (parts.hostname or "").lower()
+    if parts.scheme.lower() != "http" or host in ("localhost", "host.docker.internal"):
+        return
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return
+    except ValueError:
+        pass
+    msg = (f"--base використовує http:// для не-loopback хоста {host}: "
+           "Basic-auth креди та відповіді 1С передаються відкритим текстом")
+    print(f"WARNING: {msg}", file=sys.stderr)
+
+
 def load_config(args: argparse.Namespace) -> Config:
     """Собирает конфигурацию: defaults -> env -> CLI-флаги."""
     cfg = Config(
@@ -539,6 +558,7 @@ def load_config(args: argparse.Namespace) -> Config:
     # Креды в URL утекли бы в аудит server_start и в debug-логи httpx.
     if urlsplit(cfg.base_url).username is not None:
         raise ConfigError("не вказуйте логін/пароль у --base: використовуйте --user / --password")
+    _warn_insecure_base(cfg.base_url)
     if args.user:
         cfg.user = args.user
     if args.password:

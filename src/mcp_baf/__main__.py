@@ -9,11 +9,21 @@ import os
 import sys
 
 from mcp_baf_audit import default_cache_dir
+from mcp_baf.fileperm import restrict_file
 from mcp_baf.config import Config, ConfigError, load_config, parse_args
 
 SERVER_LOG_NAME = "server.log"
 SERVER_LOG_MAX_BYTES = 5 * (1 << 20)
 SERVER_LOG_BACKUPS = 3
+
+
+class _PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """RotatingFileHandler, создающий и ротируемые файлы с правами 0600."""
+
+    def _open(self):
+        stream = super()._open()
+        restrict_file(self.baseFilename)
+        return stream
 
 
 def _setup_logging(debug: bool, cache_dir: str) -> None:
@@ -44,7 +54,7 @@ def _setup_logging(debug: bool, cache_dir: str) -> None:
     log_dir = cache_dir or default_cache_dir("mcp-baf")
     try:
         os.makedirs(log_dir, exist_ok=True)
-        file_handler = logging.handlers.RotatingFileHandler(
+        file_handler = _PrivateRotatingFileHandler(
             os.path.join(log_dir, SERVER_LOG_NAME),
             maxBytes=SERVER_LOG_MAX_BYTES,
             backupCount=SERVER_LOG_BACKUPS,

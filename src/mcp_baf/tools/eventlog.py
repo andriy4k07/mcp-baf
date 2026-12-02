@@ -13,7 +13,7 @@ from mcp_baf_audit import AuditWriter
 from mcp_baf.client import OneCClient
 from mcp_baf import techlog
 from mcp_baf.pii import MASKING_NOTE, mask_pii_text
-from mcp_baf.tools.common import clamp_limit, traced_text, truncate_output
+from mcp_baf.tools.common import clamp_limit, escape_pipe, traced_text, truncate_output
 
 DEFAULT_EVENT_LOG_LIMIT = 50
 MAX_EVENT_LOG_LIMIT = 500
@@ -123,7 +123,8 @@ def format_event_log(r: dict[str, Any], mask_pii: bool = False) -> str:
     иначе агент потеряет возможность фильтровать по пользователю.
     """
     def cell(value: Any) -> str:
-        return mask_pii_text(value) if mask_pii else str(value or "")
+        # Поля пишут пользователи 1С: переводы строк и «|» — вектор prompt injection.
+        return escape_pipe(mask_pii_text(value) if mask_pii else str(value or ""))
 
     lines = ["## Журнал регистрации", ""]
 

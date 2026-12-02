@@ -266,3 +266,25 @@ def test_techlog_dir_env_and_cli(monkeypatch, tmp_path):
     assert load_config(parse_args(["--techlog-dir", str(b)])).techlog_dir == str(b)
     with pytest.raises(ConfigError, match="techlog-dir"):
         load_config(parse_args(["--techlog-dir", str(tmp_path / "missing")]))
+
+
+def test_argparse_rejects_abbreviated_flags():
+    # Аббревиатуры обходили бы guard секретов в service.py (точные имена флагов).
+    with pytest.raises(SystemExit):
+        parse_args(["--http-tok", "secret"])
+    with pytest.raises(SystemExit):
+        parse_args(["--passw", "x"])
+
+
+@pytest.mark.parametrize("base,warn", [
+    ("http://localhost:8080/x/hs/mcp-baf", False),
+    ("http://127.0.0.1/x", False),
+    ("http://[::1]/x", False),
+    ("http://host.docker.internal/x", False),
+    ("https://1c.example.com/x", False),
+    ("http://1c.example.com/x", True),
+    ("http://10.0.0.5/x", True),
+])
+def test_insecure_base_warning(base, warn, capsys):
+    load_config(parse_args(["--base", base]))
+    assert ("відкритим текстом" in capsys.readouterr().err) is warn
