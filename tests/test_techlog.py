@@ -171,3 +171,14 @@ def test_tool_techlog_not_configured(tmp_path):
 
     with pytest.raises(ToolError, match="techlog-dir"):
         asyncio.run(_tool(tmp_path)(source="techlog"))
+
+
+def test_malformed_event_line_is_skipped(tmp_path):
+    bad = (
+        "99:99.000001-5,TLOCK,5,Regions=Bad\n"
+        f"05:10.000001-{'9' * 5000},TLOCK,5,Regions=Huge\n"
+        "05:10.000001-100,TLOCK,5,Regions=Good\n"
+    )
+    make_log(tmp_path, text=bad)
+    res = techlog.scan(str(tmp_path), datetime(2026, 11, 18, 5, 0), datetime(2026, 11, 18, 5, 59, 59))
+    assert res.tlock == 1 and list(res.regions) == ["Good"]
