@@ -23,8 +23,9 @@ from mcp_baf.client import OneCClient, OneCError
 from mcp_baf.dumpindex import formparser
 from mcp_baf.dumpindex.modulenames import OBJECT_TYPE_TO_DUMP_DIR, nfc
 from mcp_baf.pii import MASKING_NOTE, mask_pii_text
+from mcp_baf.dumpindex.modulenames import nfc
 from mcp_baf.tools.common import (
-    escape_pipe, object_path_segments, traced_text, truncate_output,
+    canonical_kind, escape_pipe, object_path_segments, traced_text, truncate_output,
     validate_metadata_name,
 )
 
@@ -52,7 +53,7 @@ def register(
     )
     async def get_form_structure(
         object_type: Annotated[str, Field(
-            description="Тип объекта: Document, Catalog, DataProcessor, Report и т.д."
+            description="Тип объекта: Document, Catalog, DataProcessor, Report и т.д. (принимаются и русские/украинские: Справочник, Довідник)"
         )],
         object_name: Annotated[str, Field(description="Имя объекта метаданных")],
         form_name: Annotated[str, Field(description=(
@@ -62,6 +63,8 @@ def register(
     ) -> str:
         if not object_type or not object_name:
             raise ValueError("object_type and object_name are required")
+        object_name = nfc(object_name)
+        object_type = canonical_kind(object_type, "en")  # Довідник/Справочник -> Catalog
 
         async def run() -> str:
             form: dict[str, Any] = {}

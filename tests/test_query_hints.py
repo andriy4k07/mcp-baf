@@ -274,3 +274,8 @@ def test_advisor_english_virtual_names_tip(q, vt):
 ])
 def test_advisor_english_names_no_false_positive(q):
     assert advise_query(q) == []
+
+
+def test_close_matches_nfd_input():
+    from mcp_baf.tools.query_hints import _close
+    assert _close('майстерня'.replace('й', 'й'), ['Майстерня']) == ['Майстерня']

@@ -47,7 +47,10 @@ PII_COLUMN_MARKERS = tuple(m.lower() for m in (
     "Пароль", "Логин", "Токен", "ИмяПользователя",
     "Логін", "ІмяКористувача", "Ім'яКористувача", "Серія",
     "Password", "Login", "Token",
-    "СНИЛС", "НомерКарты", "ЛицевойСчет", "Серия", "Номер", "КемВыдан",
+    "СНИЛС", "НомерКарты", "НомерКартки", "ЛицевойСчет", "Серия", "Номер", "КемВыдан",
+    # Банковские счета: узкие маркеры; голое «карта» не берём — зацепит
+    # КартаЛояльности/КартаСайта и прочие не-ПДн колонки
+    "IBAN", "НомерСчета", "РасчетныйСчет", "РозрахунковийРахунок", "НомерРахунку",
     # Issue #164 (upstream vladimir-kharin/1c_mcp PR #36): ЄДРПОУ/ДРФО-копии
     # идентификаторов юрлиц и контрагентов (КонтрагентЄДРПОУ, КодДРФО).
     "ЄДРПОУ", "ЕДРПОУ", "ДРФО",
@@ -85,9 +88,29 @@ PII_VALUE_RE = re.compile(_PHONE_RE + "|" + _EMAIL_RE)
 # разделители/префикс нельзя — голые "0671234567" в комментариях 1С
 # реальный канал утечки (тест #46); ложное маскирование безобиднее.
 _IDENT_RE = r"(?<![0-9a-zA-Z-])[0-9a-zA-Z-]*[a-zA-Z][0-9a-zA-Z-]*(?![0-9a-zA-Z-])"
+# IBAN (только UA: 2 цифры + 25, одиночные пробелы допустимы) и номер карты
+# (16 цифр, группы по 4 через пробел/дефис; маскируется только при валидной
+# контрольной сумме Луна) стоят ДО ident/phone: иначе «UA…» уходит в ident, а
+# карта с ведущим 0/38 частично съедается телефоном.
+# shortcut: общий IBAN других стран не ловим — ради ложных срабатываний на
+# артикулах; добавить, если понадобятся иностранные счета.
+_IBAN_RE = r"(?<![0-9a-zA-Z-])UA\d{2}(?: ?\d){25}(?!\d)"
+_CARD_RE = r"(?<![\d-])\d{4}(?P<sep>[ -]?)\d{4}(?P=sep)\d{4}(?P=sep)\d{4}(?![\d-])"
 PII_TEXT_RE = re.compile(
-    r"(?P<email>" + _EMAIL_RE + r")|(?P<ident>" + _IDENT_RE + r")|(?P<phone>" + _PHONE_RE + r")"
+    r"(?P<email>" + _EMAIL_RE + r")|(?P<iban>" + _IBAN_RE + r")|(?P<card>" + _CARD_RE
+    + r")|(?P<ident>" + _IDENT_RE + r")|(?P<phone>" + _PHONE_RE + r")"
 )
+
+
+def _luhn_ok(digits: str) -> bool:
+    """Контрольная сумма Луна для номера карты."""
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        d = int(ch)
+        if i % 2:
+            d = d * 2 - 9 if d > 4 else d * 2
+        total += d
+    return total % 10 == 0
 
 # --- Ключ токенов (issue #53, п.2) ---------------------------------------
 
@@ -316,10 +339,15 @@ def pii_token(value: Any) -> str:
 def scrub_pii_text(text: str, repl: Callable[[str], str]) -> str:
     """Заменяет телефон/email на repl(match), идентификатороподобные токены
     (GUID, артикулы, e1cib-ссылки) оставляет нетронутыми."""
-    return PII_TEXT_RE.sub(
-        lambda m: m.group() if m.group("ident") else repl(m.group()),
-        text,
-    )
+    def _sub(m: re.Match[str]) -> str:
+        if m.group("ident"):
+            return m.group()
+        # 16-значный прогон без валидной суммы Луна — артикул, не карта
+        if m.group("card") is not None and not _luhn_ok(re.sub(r"\D", "", m.group())):
+            return m.group()
+        return repl(m.group())
+
+    return PII_TEXT_RE.sub(_sub, text)
 
 
 def mask_pii_value(value: Any) -> Any:

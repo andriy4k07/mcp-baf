@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import quote
 
 from mcp_baf.client import OneCClient
-from mcp_baf.dumpindex.modulenames import METADATA_TYPES
+from mcp_baf.dumpindex.modulenames import METADATA_TYPES, nfc
 from mcp_baf.tools.metadata import filter_noise, load_tree
 
 # Может ли пользователь звать HTTP-метод (см. access.TOOL_METHODS); без AccessMCP — всегда да.
@@ -79,8 +79,8 @@ def parse_missing(error_text: str) -> list[tuple[str, str]]:
 
 
 def _close(name: str, options: list[str]) -> list[str]:
-    low = {o.lower(): o for o in options}
-    return [low[m] for m in difflib.get_close_matches(name.lower(), list(low), 3, 0.6)]
+    low = {nfc(o).casefold(): o for o in options}
+    return [low[m] for m in difflib.get_close_matches(nfc(name).casefold(), list(low), 3, 0.6)]
 
 
 async def error_hints(
