@@ -36,7 +36,7 @@ def register(mcp: MCPServer, client: OneCClient, audit: AuditWriter) -> None:
             "Тип объекта метаданных: Catalog, Document, Enum, InformationRegister, "
             "AccumulationRegister, AccountingRegister, CalculationRegister, ChartOfAccounts, "
             "ChartOfCharacteristicTypes, ChartOfCalculationTypes, ExchangePlan, BusinessProcess, "
-            "Task, DataProcessor, Report. Для Enum дополнительно возвращается поле values "
+            "Task, DataProcessor, Report (принимаются и русские/украинские имена: Справочник, Довідник). Для Enum дополнительно возвращается поле values "
             "со списком значений перечисления."
         ))],
         object_name: Annotated[str, Field(

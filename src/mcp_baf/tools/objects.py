@@ -10,8 +10,9 @@ from uuid import UUID
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from mcp_baf.dumpindex.modulenames import nfc
 from mcp_baf.pii import mask_pii_text
-from mcp_baf.tools.common import escape_pipe, traced_text
+from mcp_baf.tools.common import canonical_kind, escape_pipe, traced_text
 
 Scope = Literal["catalogs", "documents", "information_registers", "accumulation_registers", "accounting_registers", "calculation_registers", "all"]
 DEFAULT_SCOPE = ["catalogs", "documents", "information_registers", "accumulation_registers"]
@@ -22,10 +23,15 @@ REFERENCE_KINDS = {
 NAME = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
 
 
-def validate_kind(kind: str) -> None:
-    parts = kind.split(".")
+def validate_kind(kind: str) -> str:
+    """Проверяет Тип.Имя и возвращает его в NFC."""
+    parts = nfc(kind).split(".")
+    if len(parts) == 2:
+        parts[0] = canonical_kind(parts[0], "ru")  # Catalog/Довідник -> Справочник
+    kind = ".".join(parts)
     if len(parts) != 2 or parts[0] not in REFERENCE_KINDS or not NAME.fullmatch(parts[1]):
         raise ValueError("Ожидается тип из метаданных: " + ", ".join(sorted(REFERENCE_KINDS)) + ".ИмяОбъекта")
+    return kind
 
 
 def validate_ref(ref: str) -> str:
@@ -48,7 +54,7 @@ def parse_link(link: str) -> tuple[str, str]:
         raise ValueError("Ожидается e1cib/data/Тип.Имя?ref=... или URL публикации с такой ссылкой")
     path, _, query = candidate.partition("?")
     kind = path.removeprefix("e1cib/data/")
-    validate_kind(kind)
+    kind = validate_kind(kind)
     only_ref = "Ссылка должна содержать ровно один параметр ref"
     if not query:
         raise ValueError(only_ref)
@@ -133,7 +139,8 @@ def register(mcp, client, audit, mask_pii: bool = False):
         timeout_budget_sec: Annotated[int, Field(ge=1, le=120)] = 30,
     ) -> str:
         async def run():
-            validate_kind(ref_kind)
+            nonlocal ref_kind
+            ref_kind = validate_kind(ref_kind)
             areas = DEFAULT_SCOPE if scope is None else scope
             if not areas:
                 raise ValueError("scope не может быть пустым; используйте catalogs, documents, information_registers, accumulation_registers, accounting_registers, calculation_registers, all")
@@ -145,7 +152,7 @@ def register(mcp, client, audit, mask_pii: bool = False):
     async def get_object_link(mode: Literal["make", "resolve"], ref: str = "", kind: str = "", link: str = "") -> str:
         async def run():
             target_kind, target_ref = parse_link(link) if mode == "resolve" else (kind, validate_ref(ref))
-            validate_kind(target_kind)
+            target_kind = validate_kind(target_kind)
             r = await client.post("/object-link", dict(mode=mode, ref=target_ref, kind=target_kind))
             if not r.get("found"):
                 return "Объект не найден или недоступен в пределах прав пользователя."
@@ -159,14 +166,19 @@ def register(mcp, client, audit, mask_pii: bool = False):
             return f"## Объект\n\n[{label}]({output_link})\n\nТип: `{_required_str(r, 'kind', 'get_object_link')}`\nGUID: `{_required_str(r, 'ref', 'get_object_link')}`"
         return await traced_text(audit, "get_object_link", run, args={"mode": mode, "ref": ref, "kind": kind})
 
-    @mcp.tool(description="Права объекта метаданных для текущего HTTP-пользователя; user_name — предпросмотр эффективных прав и наличия RLS для пользователя ИБ (плюс имена его ролей) по API прав платформы, без выполнения запросов от его имени; user_name и roles требуют административных прав. metadata_object — Тип.Имя, тип принимается в английской (Catalog, Document) или русской (Справочник, Документ) форме. rights — имена прав платформы, пустой список использует типовые права объекта. Проверка RLS не выполняется. Недоступная проверка не означает отсутствие права.", annotations=ToolAnnotations(read_only_hint=True))
+    @mcp.tool(description="Права объекта метаданных для текущего HTTP-пользователя; user_name — предпросмотр эффективных прав и наличия RLS для пользователя ИБ (плюс имена его ролей) по API прав платформы, без выполнения запросов от его имени; user_name и roles требуют административных прав. metadata_object — Тип.Имя, тип принимается в английской (Catalog, Document), русской (Справочник, Документ) или украинской (Довідник) форме. rights — имена прав платформы, пустой список использует типовые права объекта. Проверка RLS не выполняется. Недоступная проверка не означает отсутствие права.", annotations=ToolAnnotations(read_only_hint=True))
     async def get_metadata_rights(metadata_object: str, user_name: str = "", rights: list[str] | None = None, roles: list[str] | None = None) -> str:
         async def run():
-            parts = metadata_object.split(".")
+            nonlocal metadata_object
+            parts = nfc(metadata_object).split(".")
+            if len(parts) == 2:
+                if parts[0] not in METADATA_RIGHTS_KINDS:  # en/ru уходят как есть
+                    parts[0] = canonical_kind(parts[0], "en")  # Довідник -> Catalog
+            metadata_object = ".".join(parts)
             if len(parts) != 2 or not all(NAME.fullmatch(p) for p in parts):
                 raise ValueError("metadata_object: ожидается Тип.Имя из метаданных")
             if parts[0] not in METADATA_RIGHTS_KINDS:
-                raise ValueError("metadata_object: неизвестный тип; принимаются английские (Catalog, Document) и русские (Справочник, Документ) имена")
+                raise ValueError("metadata_object: неизвестный тип; принимаются английские (Catalog, Document), русские (Справочник, Документ) и украинские (Довідник, Документ) имена")
             r = await client.post("/metadata-rights", dict(metadata_object=metadata_object, user_name=user_name, rights=rights or [], roles=roles or []))
             # Колонка RLS появляется только в предпросмотре «от имени user_name».
             preview = any("rls" in row for row in r.get("rights", []))

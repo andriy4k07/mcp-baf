@@ -11,8 +11,9 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from mcp_baf_audit import AuditWriter
+from mcp_baf.dumpindex.modulenames import nfc
 from mcp_baf.client import OneCClient, OneCError
-from mcp_baf.tools.common import traced_text, truncate_output
+from mcp_baf.tools.common import canonical_kind, traced_text, truncate_output
 
 # Все известные категории метаданных 1С в порядке отображения:
 # (ключ JSON-ответа 1С, отображаемое название).
@@ -75,10 +76,13 @@ def register(mcp: MCPServer, client: OneCClient, audit: AuditWriter) -> None:
         filter: Annotated[str, Field(description=(
             "Категория метаданных для фильтрации: Справочники, Документы, Перечисления, "
             "Обработки, Отчеты, РегистрыСведений, РегистрыНакопления, ОбщиеМодули и др. "
+            "(принимаются также украинские и английские названия: Довідники, Catalogs). "
             "Если не указан — возвращаются все категории."
         ))] = "",
     ) -> str:
         async def run() -> str:
+            nonlocal filter
+            filter = canonical_kind(filter, "ru_pl")  # Довідники/Catalogs -> Справочники
             tree = await load_tree(client, cache, filter)
             filter_noise(tree)
 

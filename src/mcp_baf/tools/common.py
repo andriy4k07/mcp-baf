@@ -14,6 +14,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_baf_audit import AuditWriter, get_trace_id, new_trace_id, set_trace_id
 
 from mcp_baf.client import OneCError
+from mcp_baf.dumpindex.modulenames import nfc
 
 # Ожидаемые отказы: их текст — подсказка агенту. SDK 2 отдаёт клиенту текст
 # только ToolError, всё остальное (баги) остаётся скрытым и идёт в server.log.
@@ -83,8 +84,65 @@ MAX_TOOL_OUTPUT_CHARS = 60_000
 MAX_CELL_CHARS = 2000
 
 
+# Единая таблица псевдонимов видов метаданных: en, ru, ua (ед.ч.), ru, ua, en (мн.ч.).
+# Пустая строка — у вида нет такой формы. Инструменты принимают любой вариант и
+# канонизируют его в ту форму, которую ждёт 1С (en / ru ед.ч. / ru мн.ч.).
+_KIND_ROWS = """
+Catalog Справочник Довідник Справочники Довідники Catalogs
+Document Документ Документ Документы Документи Documents
+Enum Перечисление Перелічення Перечисления Перелічення Enums
+DataProcessor Обработка Обробка Обработки Обробки DataProcessors
+Report Отчет Звіт Отчеты Звіти Reports
+InformationRegister РегистрСведений РегістрВідомостей РегистрыСведений РегістриВідомостей InformationRegisters
+AccumulationRegister РегистрНакопления РегістрНакопичення РегистрыНакопления РегістриНакопичення AccumulationRegisters
+AccountingRegister РегистрБухгалтерии РегістрБухгалтерії РегистрыБухгалтерии РегістриБухгалтерії AccountingRegisters
+CalculationRegister РегистрРасчета РегістрРозрахунку РегистрыРасчета РегістриРозрахунку CalculationRegisters
+ChartOfAccounts ПланСчетов ПланРахунків ПланыСчетов ПланиРахунків ChartsOfAccounts
+ChartOfCharacteristicTypes ПланВидовХарактеристик ПланВидівХарактеристик ПланыВидовХарактеристик ПланиВидівХарактеристик ChartsOfCharacteristicTypes
+ChartOfCalculationTypes ПланВидовРасчета ПланВидівРозрахунку ПланыВидовРасчета ПланиВидівРозрахунку ChartsOfCalculationTypes
+ExchangePlan ПланОбмена ПланОбміну ПланыОбмена ПланиОбміну ExchangePlans
+BusinessProcess БизнесПроцесс БізнесПроцес БизнесПроцессы БізнесПроцеси BusinessProcesses
+Task Задача Задача Задачи Задачі Tasks
+Constant Константа Константа Константы Константи Constants
+- - - ЖурналыДокументов ЖурналиДокументів DocumentJournals
+- - - ОбщиеМодули ЗагальніМодулі CommonModules
+- - - ОбщиеФормы ЗагальніФорми CommonForms
+- - - ОбщиеКоманды ЗагальніКоманди CommonCommands
+- - - Роли Ролі Roles
+- - - Подсистемы Підсистеми Subsystems
+"""
+
+
+def _alias_key(s: str) -> str:
+    return nfc(s).replace("ё", "е").replace("Ё", "Е")
+
+
+# форма -> {ключ без ё: каноническое значение}; "en" и "ru" — единственное число.
+_ALIASES: dict[str, dict[str, str]] = {"en": {}, "ru": {}, "ru_pl": {}}
+for _line in _KIND_ROWS.strip().splitlines():
+    _en, _ru, _ua, _ru_pl, _ua_pl, _en_pl = (x if x != "-" else "" for x in _line.split())
+    for _name in (_en, _ru, _ua):
+        if _name:
+            _ALIASES["en"][_alias_key(_name)] = _en
+            _ALIASES["ru"][_alias_key(_name)] = _ru
+    for _name in (_ru_pl, _ua_pl, _en_pl):
+        _ALIASES["ru_pl"][_alias_key(_name)] = _ru_pl
+
+
+def canonical_kind(value: str, form: str) -> str:
+    """Приводит вид метаданных (en/ru/ua, регистр значим, ё=е) к форме form: en, ru или ru_pl.
+
+    Неизвестное значение возвращается как есть — его отклонит обычная проверка.
+    """
+    if not isinstance(value, str):
+        return value
+    return _ALIASES[form].get(_alias_key(value), nfc(value))
+
+
 def validate_metadata_name(value: str, field: str) -> str:
-    """Проверяет имя объекта метаданных перед подстановкой в URL/путь."""
+    """Проверяет имя объекта метаданных перед подстановкой в URL/путь; возвращает NFC."""
+    # NFD (вставка с macOS): «й» = и + U+0306, а \w комбинируемый знак не матчит.
+    value = nfc(value) if isinstance(value, str) else value
     if not isinstance(value, str) or not METADATA_NAME_RE.fullmatch(value):
         raise ValueError(
             f"{field}: ожидается имя объекта метаданных — буква или подчёркивание, "
@@ -94,7 +152,10 @@ def validate_metadata_name(value: str, field: str) -> str:
 
 
 def validate_metadata_type(value: str, allowed: Collection[str]) -> str:
-    """Проверяет тип объекта по белому списку поддерживаемых типов."""
+    """Проверяет тип объекта по белому списку; принимает en/ru/ua, возвращает английскую форму."""
+    value = nfc(value) if isinstance(value, str) else value
+    if isinstance(value, str) and value not in allowed:
+        value = canonical_kind(value, "en")
     if not isinstance(value, str) or value not in allowed:
         raise ValueError(
             "object_type: ожидается один из типов: " + ", ".join(sorted(allowed))

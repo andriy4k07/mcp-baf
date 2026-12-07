@@ -228,3 +228,47 @@ def test_rights_user_name_must_be_string(tmp_path):
         call(server, 'get_metadata_rights', metadata_object='Документ.Продажа', user_name=5)
     assert not requests
     asyncio.run(client.aclose())
+
+
+NFD_NAME = 'Майстерня'.replace('й', 'й')
+
+
+def test_nfd_kind_is_normalized_and_sent_as_nfc(tmp_path):
+    import unicodedata
+    from mcp_baf.tools.common import validate_metadata_name, validate_metadata_type
+    assert NFD_NAME != 'Майстерня'
+    assert validate_metadata_name(NFD_NAME, 'name') == 'Майстерня'
+    assert validate_metadata_type('Справочник', {'Справочник'}) == 'Справочник'
+    assert objects.validate_kind('Справочник.' + NFD_NAME) == 'Справочник.Майстерня'
+    server, client, requests = setup_tools(tmp_path, dict(hits=[], timeout_exceeded=False, truncated=False, skipped_names=[]))
+    call(server, 'find_object_references', ref=GUID, ref_kind='Справочник.' + NFD_NAME)
+    sent = json.loads(requests[0].content)['ref_kind']
+    assert sent == unicodedata.normalize('NFC', sent) == 'Справочник.Майстерня'
+
+
+@pytest.mark.parametrize("name", ["Catalog", "Довідник", "Справочник"])
+def test_kind_aliases_canonicalize_per_validator(name):
+    from mcp_baf.dumpindex.modulenames import OBJECT_TYPE_TO_DUMP_DIR
+    from mcp_baf.tools.common import validate_metadata_type
+    assert validate_metadata_type(name, OBJECT_TYPE_TO_DUMP_DIR) == "Catalog"
+    assert objects.validate_kind(f"{name}.Товары") == "Справочник.Товары"
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("Довідники", "Справочники"), ("Catalogs", "Справочники"), ("Отчёты", "Отчеты"),
+    ("Звіти", "Отчеты"), ("РегістриВідомостей", "РегистрыСведений"), ("Foo", "Foo"),
+])
+def test_tree_filter_aliases(name, expected):
+    from mcp_baf.tools.common import canonical_kind
+    assert canonical_kind(name, "ru_pl") == expected
+
+
+def test_unknown_kind_still_rejected():
+    from mcp_baf.dumpindex.modulenames import OBJECT_TYPE_TO_DUMP_DIR
+    from mcp_baf.tools.common import validate_metadata_type
+    with pytest.raises(ValueError):
+        objects.validate_kind("Foo.Товары")
+    with pytest.raises(ValueError):
+        objects.validate_kind("Довідники.Товары")
+    with pytest.raises(ValueError):
+        validate_metadata_type("Catalogs", OBJECT_TYPE_TO_DUMP_DIR)
