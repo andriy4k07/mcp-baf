@@ -664,3 +664,33 @@ def test_phone_with_en_em_dash_masked_but_dates_kept():
 
     out = mask_pii_text("тел 067–123–45–67 або 067—123—45—67; дата 12.03.2026, арт. 067.123.45.67")
     assert out.count("PII:") == 2 and "12.03.2026" in out and "067.123.45.67" in out
+
+
+@pytest.mark.parametrize("src", [
+    "UA213223130000026007233566001",
+    "UA21 3223 1300 0002 6007 2335 6600 1",
+    "4111 1111 1111 1111",
+    "4111-1111-1111-1111",
+    "4111111111111111",
+    "0000 0000 0000 0000",  # ведущий 0: не должен частично уйти в телефон
+])
+def test_scrub_masks_iban_and_card(src):
+    out = pii.mask_pii_text(f"рахунок {src}.")
+    assert out.startswith("рахунок PII:") and out.endswith(".")
+    assert out.count("PII:") == 1
+
+
+def test_scrub_keeps_non_luhn_16_digits():
+    for s in ("1234567812345678", "4149 4993 1234 5678"):
+        assert pii.mask_pii_text(s) == s
+
+
+def test_scrub_phone_still_masked_with_card_rules():
+    assert pii.mask_pii_text("тел 0671234567").count("PII:") == 1
+    assert "PII:" not in pii.mask_pii_text("UAH-12345")
+
+
+def test_iban_column_markers():
+    for name in ("IBAN", "НомерСчета", "РасчетныйСчет", "НомерКартки"):
+        assert pii._is_pii_name(name)
+    assert not pii._is_pii_name("КартаЛояльности")
