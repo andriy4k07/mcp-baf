@@ -173,7 +173,7 @@ class AccessMCP(MCPServer):
                 self._access_reason = reason_code
                 self._access_error = (
                     "Проверка прав /capabilities недоступна. Проверьте подключение, "
-                    "права HTTP-пользователя и установите расширение 0.6.0 или новее."
+                    "права HTTP-пользователя и установите расширение 0.7.3 или новее."
                     + (f" Причина 1С: {reason_code}." if reason_code else "")
                 )
                 if cause := capabilities_failure_cause(exc):
