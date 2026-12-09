@@ -188,8 +188,21 @@ def test_metadata_full_tree_is_cached_between_calls(tmp_path):
     server, client, requests = setup(tmp_path, metadata, {"Справочники": ["Валюты"]})
     call(server, "get_metadata_tree")
     call(server, "get_metadata_tree")
-    # Обход 26 коллекций не повторяется на каждый обзорный вызов.
+    # Обход всех коллекций не повторяется на каждый обзорный вызов.
     assert len(requests) == 1
+    asyncio.run(client.aclose())
+
+
+def test_metadata_new_categories_and_aliases(tmp_path):
+    tree = {"РегламентныеЗадания": ["Обмен"], "ОпределяемыеТипы": ["Сумма"], "Боты": ["Бот1"]}
+    server, client, requests = setup(tmp_path, metadata, tree)
+    text = call(server, "get_metadata_tree")
+    assert "**Регламентные задания** (1)" in text
+    assert "**Определяемые типы** (1)" in text and "**Боты** (1)" in text
+    call(server, "get_metadata_tree", filter="ScheduledJobs")
+    assert requests[-1].url.params["filter"] == "РегламентныеЗадания"
+    call(server, "get_metadata_tree", filter="ВизначуваніТипи")
+    assert requests[-1].url.params["filter"] == "ОпределяемыеТипы"
     asyncio.run(client.aclose())
 
 
