@@ -30,6 +30,9 @@ for english, russian in (
 WHITESPACE = ' \t\r\n﻿\xa0\f'
 IDENTIFIER = re.compile(r'[^\W\d]\w*', re.UNICODE)
 NUMBER = re.compile(r'\d+(?:\.\d+)?')
+# Аннотация: &Имя и необязательные параметры в скобках (&Вместо("Метод")); после
+# неё на той же строке может идти объявление (&НаСервере Процедура Х()).
+ANNOTATION = re.compile(r'&\w+(?:[ \t]*\((?:"(?:[^"\n]|"")*"|[^)"\n])*\))?')
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,8 @@ def lex(source: str) -> tuple[list[Token], list[Diagnostic]]:
             end = source.find('\n', offset)
             end = len(source) if end < 0 else end
             kind = 'comment'
+        elif char == '&' and blank and (match := ANNOTATION.match(source, offset)):
+            end, kind = match.end(), 'annotation'
         elif char in '#&' and blank:
             end = source.find('\n', offset)
             end = len(source) if end < 0 else end

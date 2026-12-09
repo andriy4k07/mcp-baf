@@ -521,3 +521,52 @@ def test_plain_type_names_with_help(monkeypatch):
     monkeypatch.setattr(native, 'MIN_KNOWN_TYPES', 2)
     assert [line for line, _ in flagged(src, types)] == [3, 5]
     assert flagged(src, None) == [] and flagged(src, frozenset()) == []
+
+
+# --- #179: аннотации расширений, недописанный цикл, комментарии ---
+
+@pytest.mark.parametrize('annotation, call, header', [
+    ('&Перед("Записать")', 'ПродолжитьВызов();', 'Процедура Расш_Записать()'),
+    ('&После("Записать")', '', 'Процедура Расш_Записать()'),
+    ('&Вместо("Получить")', 'Возврат ПродолжитьВызов(П);', 'Функция Расш_Получить(П)'),
+    ('&ИзменениеИКонтроль("Получить")', 'Возврат 1;', 'Функция Расш_Получить(П)'),
+    ('&Around("Get")', 'Return ProceedWithCall(P);', 'Function Ext_Get(P)'),
+    ('&Before("Write")', '', 'Procedure Ext_Write()'),
+    ('&After("Write")', '', 'Procedure Ext_Write()'),
+    ('&ChangeAndValidate("Get")', 'Return 1;', 'Function Ext_Get(P)'),
+])
+@pytest.mark.parametrize('same_line', [False, True])
+def test_extension_annotations_no_false_diagnostics(annotation, call, header, same_line):
+    end = 'КонецФункции' if header.lower().startswith(('функция', 'function')) else 'КонецПроцедуры'
+    sep = ' ' if same_line else '\n'
+    assert codes(f'{annotation}{sep}{header}\n{call}\n{end}\n') == set()
+
+
+def test_annotation_and_declaration_on_same_line_is_formatted():
+    src = '&НаСервере Процедура Х()\nА = 1;\nКонецПроцедуры\n'
+    assert format_source(src) == '&НаСервере Процедура Х()\n    А = 1;\nКонецПроцедуры\n'
+
+
+@pytest.mark.parametrize('src', [
+    'Для Каждого', 'Для Каждого Х Из', 'Для Каждого Х Из А', 'Для Каждого Х Из А Цикл',
+    'Процедура П()\n#Если Сервер Тогда\nДля Каждого Х Из\n#КонецЕсли\nКонецПроцедуры',
+    'Процедура П()\nДля Каждого Х Из А Цикл\n#Если Сервер Тогда\nА = 1;\n#КонецЕсли\nКонецПроцедуры',
+])
+def test_incomplete_for_each_is_clean_parse_error(src):
+    assert 'ParseError' in codes(src)
+
+
+def test_checks_in_preprocessor_branches_are_documented():
+    def branch(condition):
+        return f'#Если {condition} Тогда\nПроцедура Найти()\nКонецПроцедуры\n#КонецЕсли\n'
+    assert 'ReservedDeclarationName' not in codes(branch('Сервер'))
+    assert 'ReservedDeclarationName' not in codes(branch('Ложь'))
+    assert 'ReservedDeclarationName' in codes(branch('Истина'))
+
+
+def test_comments_and_strings_do_not_count_as_code():
+    src = ('Процедура Тест()\n    Перем Х;\n    // Х = 1; НеизвестныйМетод();\n'
+           '    Т = "Х НеизвестныйМетод(1)";\n    Сообщить(Т);\nКонецПроцедуры\n')
+    items = analyze(src)
+    assert [i['code'] for i in items if i['line'] == 2] == ['UnusedLocalVariable']
+    assert not [i for i in items if i['code'] == 'UnknownGlobalCall']
