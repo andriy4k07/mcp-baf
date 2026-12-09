@@ -110,6 +110,29 @@ Constant Константа Константа Константы Констан
 - - - ОбщиеКоманды ЗагальніКоманди CommonCommands
 - - - Роли Ролі Roles
 - - - Подсистемы Підсистеми Subsystems
+- - - РегламентныеЗадания РегламентніЗавдання ScheduledJobs
+- - - WebСервисы WebСервіси WebServices
+- - - HTTPСервисы HTTPСервіси HTTPServices
+- - - ОбщиеРеквизиты ЗагальніРеквізити CommonAttributes
+- - - ПараметрыСеанса ПараметриСеансу SessionParameters
+- - - ПодпискиНаСобытия ПідпискиНаПодії EventSubscriptions
+- - - ФункциональныеОпции ФункціональніОпції FunctionalOptions
+- - - ПараметрыФункциональныхОпций ПараметриФункціональнихОпцій FunctionalOptionsParameters
+- - - ОпределяемыеТипы ВизначуваніТипи DefinedTypes
+- - - ХранилищаНастроек СховищаНалаштувань SettingsStorages
+- - - ОбщиеКартинки ЗагальніКартинки CommonPictures
+- - - ПакетыXDTO ПакетиXDTO XDTOPackages
+- - - Последовательности Послідовності Sequences
+- - - КритерииОтбора КритеріїВідбору FilterCriteria
+- - - Стили Стилі Styles
+- - - ЭлементыСтиля ЕлементиСтилю StyleItems
+- - - Языки Мови Languages
+- - - Интерфейсы Інтерфейси Interfaces
+- - - WSСсылки WSПосилання WSReferences
+- - - ВнешниеИсточникиДанных ЗовнішніДжерелаДаних ExternalDataSources
+- - - Боты Боти Bots
+- - - СервисыИнтеграции СервісиІнтеграції IntegrationServices
+- - - WebSocketКлиенты WebSocketКлієнти WebSocketClients
 """
 
 
