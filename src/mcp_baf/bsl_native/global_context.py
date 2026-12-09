@@ -15,6 +15,7 @@ from mcp_baf.bsl._functions_data import BUILTIN_FUNCTIONS
 # (Закрыть, Записать, Прочитать, ...): они вызываются без получателя внутри
 # модулей форм и объектов, а тип модуля фрагмента анализатор не знает.
 _EXTRA = """
+ПродолжитьВызов/ProceedWithCall
 ОткрытьФорму/OpenForm ОткрытьФормуМодально/OpenFormModal ОткрытьЗначение/OpenValue
 ЗаполнитьЗначенияСвойств/FillPropertyValues УстановитьПривилегированныйРежим/SetPrivilegedMode
 ПривилегированныйРежим/PrivilegedMode Найти/Find СтрШаблон/StrTemplate СтрСравнить/StrCompare
