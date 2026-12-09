@@ -121,7 +121,7 @@ Constant Константа Константа Константы Констан
 - - - ОпределяемыеТипы ВизначуваніТипи DefinedTypes
 - - - ХранилищаНастроек СховищаНалаштувань SettingsStorages
 - - - ОбщиеКартинки ЗагальніКартинки CommonPictures
-- - - XDTOПакеты XDTOПакети XDTOPackages
+- - - ПакетыXDTO ПакетиXDTO XDTOPackages
 - - - Последовательности Послідовності Sequences
 - - - КритерииОтбора КритеріїВідбору FilterCriteria
 - - - Стили Стилі Styles
@@ -131,7 +131,7 @@ Constant Константа Константа Константы Констан
 - - - WSСсылки WSПосилання WSReferences
 - - - ВнешниеИсточникиДанных ЗовнішніДжерелаДаних ExternalDataSources
 - - - Боты Боти Bots
-- - - ИнтеграционныеСервисы ІнтеграційніСервіси IntegrationServices
+- - - СервисыИнтеграции СервісиІнтеграції IntegrationServices
 - - - WebSocketКлиенты WebSocketКлієнти WebSocketClients
 """
 
