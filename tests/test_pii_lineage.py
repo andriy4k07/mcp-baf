@@ -102,3 +102,21 @@ def test_lineage_never_raises(query):
 ])
 def test_lineage_tabular_section_named_like_virtual_table(query, expected):
     assert column_sources(query) == expected
+
+
+@pytest.mark.parametrize("query", [
+    "ВЫБРАТЬ * ИЗ Справочник.Контрагенты",
+    "SELECT * FROM Catalog.Counterparties",
+    "ВЫБРАТЬ Т.* ИЗ Справочник.Контрагенты КАК Т",
+    "ВЫБРАТЬ Т.* ИЗ Справочник.Контрагенты КАК Т ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Х КАК Х ПО Т.Ссылка = Х.Ссылка",
+])
+def test_star_over_real_table_falls_back_to_safe_path(query):
+    # Состав колонок неизвестен (#179): lineage нет, маскирование по имени колонки.
+    assert column_sources(query) is None
+    assert _masked(query, ["Код", "Телефон"]) == {"Телефон"}
+
+
+def test_star_from_subquery_keeps_lineage():
+    query = ("ВЫБРАТЬ * ИЗ (ВЫБРАТЬ Т.Код КАК А, Т.Телефон КАК Б "
+             "ИЗ Справочник.Контрагенты КАК Т) КАК В")
+    assert _masked(query, ["А", "Б"]) == {"Б"}
