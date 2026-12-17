@@ -92,8 +92,9 @@ async def _check_extension_version(client: OneCClient, audit: AuditLog) -> None:
 
 
 def create_server(config: Config) -> MCPServer:
-    # audit.log библиотека создаёт лениво с umask по умолчанию — заранее 0600.
-    # shortcut: ротированный новый audit.log получит режим библиотеки; закрывать в mcp-baf-audit.
+    # audit.log библиотека создаёт лениво; заранее 0600 и chmod существующего файла.
+    # mcp-baf-audit>=0.2.2 создаёт новые файлы (в т.ч. после ротации) с 0600 сам,
+    # но существующий журнал с широкими правами не меняет.
     ensure_private_file(os.path.join(config.cache_dir or default_cache_dir("mcp-baf"), "audit.log"))
     audit = AuditLog(
         config.cache_dir, config.audit_max_size_mib, config.audit_archives,

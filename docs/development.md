@@ -11,7 +11,7 @@ python -m venv .venv
 ```
 
 Python **3.11+**. Прямі залежності: `mcp>=2.3,<3`, `httpx>=0.27`,
-`mcp-baf-audit~=0.2.1`. З dev-екстри ставиться лише `pytest`.
+`mcp-baf-audit~=0.2.2`. З dev-екстри ставиться лише `pytest`.
 
 Використовується офіційний MCP SDK **2.x**: `MCPServer` і `Context` з
 `mcp.server.mcpserver`, клієнт `mcp.Client`. Python-поля мають snake_case:
@@ -33,7 +33,7 @@ Python **3.11+**. Прямі залежності: `mcp>=2.3,<3`, `httpx>=0.27`,
 Релізи пінить git-тегом:
 
 ```sh
-pip install "git+<repo>/mcp-baf-audit.git@v0.2.1"
+pip install "git+<repo>/mcp-baf-audit.git@v0.2.2"
 ```
 
 > Залежність **односпрямована**: mcp-baf залежить від mcp-baf-audit, ніколи навпаки.
