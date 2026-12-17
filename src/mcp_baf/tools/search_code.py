@@ -82,11 +82,15 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
         async def run() -> str:
             if not query:
                 raise ValueError("query is required")
+            # Сверка с диском в пределах бюджета: дальше ответ по последнему валидному индексу.
+            await asyncio.to_thread(index.ensure_fresh)
+            # Статус снимаем ДО поиска: сверка, завершившаяся позже, не должна «освежить» старую выдачу.
+            status = index.status_note()
             if mode == "usages":
                 found, modules, hits = await asyncio.to_thread(
                     index.find_usages, query, effective_limit, category, module
                 )
-                return format_usages(found, modules, hits, query)
+                return format_usages(found, modules, hits, query, status=status)
             params = SearchParams(
                 query=query,
                 category=category,
@@ -101,12 +105,14 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
                 return (
                     "Индекс пуст: в директории --dump не найдено .bsl файлов. "
                     "Проверьте путь к выгрузке конфигурации."
+                    + "\n" + _status_line(status)
                 )
 
             return format_search_result(
                 matches, total, query, mode, mask_pii=mask_pii,
                 truncated=getattr(matches, "truncated", False),
                 note=getattr(matches, "note", ""),
+                status=status,
             )
 
         return await traced_text(
@@ -121,7 +127,13 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
         )
 
 
-def format_usages(usages: list[Usage], modules: int, hits: int, query: str) -> str:
+def _status_line(status: str) -> str:
+    return f"\n> {status}\n" if status else ""
+
+
+def format_usages(
+    usages: list[Usage], modules: int, hits: int, query: str, status: str = "",
+) -> str:
     """Сгруппированный список модулей/СКД со строками и числом ссылок."""
     lines = [f'## Использования "{query}": {modules} модулей, {hits} ссылок', ""]
     if not usages:
@@ -132,12 +144,12 @@ def format_usages(usages: list[Usage], modules: int, hits: int, query: str) -> s
         lines.append(f"- {u.module} — {len(u.lines)} (строки {shown}{more})")
     if modules > len(usages):
         lines.append(f"\n> Показано {len(usages)} из {modules} модулей. Увеличьте limit.")
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n" + _status_line(status)
 
 
 def format_search_result(
     matches: list[Match], total: int, query: str, mode: str,
-    mask_pii: bool = False, truncated: bool = False, note: str = "",
+    mask_pii: bool = False, truncated: bool = False, note: str = "", status: str = "",
 ) -> str:
     """Форматирует результаты поиска; при mask_pii код маскируется по regex.
 
@@ -154,8 +166,7 @@ def format_search_result(
         "уточните запрос (category/module) или шаблон."
     )
     if not matches:
-        lines.append("Ничего не найдено." if not truncated else note)
-        return "\n".join(lines) + "\n"
+        lines.append("Ничего не найдено.")
 
     for m in matches:
         if mode in ("smart", "hybrid") and m.score > 0:
@@ -172,10 +183,12 @@ def format_search_result(
         lines.append(note)
     if hybrid_note:
         lines.append(f"> {hybrid_note}")
-    if total > len(matches):
+    if matches and total > len(matches):
         lines.append(
             f"> Показано {len(matches)} из {total} совпадений. "
             "Уточните поиск или увеличьте limit."
         )
+    if status:
+        lines.append(f"> {status}")
 
     return "\n".join(lines) + "\n"
