@@ -1102,12 +1102,10 @@ class DumpIndex:
         synonyms = build_synonym_map()
         match_parts = []
         for tok in tokens:
-            syn = synonyms.get(tok)
-            if syn:
-                match_parts.append(f'("{tok}" OR "{syn}")')
-            else:
-                match_parts.append(f'"{tok}"')
+            alts = (tok, *synonyms.get(tok, ()))
+            match_parts.append("(" + " OR ".join(f'"{a}"' for a in alts) + ")" if len(alts) > 1 else f'"{tok}"')
         match_expr = " AND ".join(match_parts)
+        expanded_query = any(p.startswith("(") for p in match_parts)
 
         filters = (
             "(:category = '' OR d.category = :category) "
@@ -1119,6 +1117,11 @@ class DumpIndex:
             "module": params.module,
             "limit": params.limit,
         }
+        order = "bm25(fts)"
+        if expanded_query:
+            # Документы с исходными токенами ранжируются выше найденных только через синоним.
+            args["exact"] = " AND ".join(f'"{t}"' for t in tokens)
+            order = "(d.id IN (SELECT rowid FROM fts WHERE fts MATCH :exact)) DESC, bm25(fts)"
 
         with self._db_lock:
             db = self._require_db()
@@ -1131,7 +1134,7 @@ class DumpIndex:
                 "SELECT d.name, d.content, -bm25(fts) AS score "
                 "FROM fts JOIN docs d ON d.id = fts.rowid "
                 f"WHERE fts MATCH :q AND {filters} "
-                "ORDER BY bm25(fts) LIMIT :limit",
+                f"ORDER BY {order} LIMIT :limit",
                 args,
             ).fetchall()
 
@@ -1139,9 +1142,7 @@ class DumpIndex:
         # документ через синоним, а исходные токены в тексте не встречаются.
         expanded = list(tokens)
         for tok in tokens:
-            syn = synonyms.get(tok)
-            if syn:
-                expanded.append(syn)
+            expanded.extend(synonyms.get(tok, ()))
 
         plain_tokens = params.query.lower().split()
         matches = []

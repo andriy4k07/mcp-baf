@@ -69,27 +69,28 @@ KEYWORD_PAIRS = {
 
 
 @lru_cache(maxsize=1)
-def build_synonym_map() -> dict[str, str]:
-    """Двунаправленная карта синонимов BSL (в нижнем регистре)."""
-    m: dict[str, str] = {}
+def build_synonym_map() -> dict[str, tuple[str, ...]]:
+    """Карта прямых синонимов BSL (в нижнем регистре), без транзитивного замыкания.
+
+    Сначала пары ключевых слов, затем пары встроенных функций; повторы убираются,
+    порядок сохраняется. Так `max` -> (максимум, макс), а `макс` -> (max,).
+    """
+    m: dict[str, list[str]] = {}
+
+    def add(a: str, b: str) -> None:
+        for k, v in ((a, b), (b, a)):
+            alts = m.setdefault(k, [])
+            if v not in alts:
+                alts.append(v)
 
     for ru, en in KEYWORD_PAIRS.items():
-        if ru == en:
-            continue
-        m[ru] = en
-        m[en] = ru
+        if ru != en:
+            add(ru, en)
 
-    # Встроенные функции платформы. Пара пропускается целиком, если любой
-    # из ключей уже занят — иначе двунаправленные цепочки ломаются, когда
-    # ключевое слово и функция делят одно английское имя.
     for fn in BUILTIN_FUNCTIONS:
         ru = fn["name"].lower()
         en = fn["name_en"].lower()
-        if not ru or not en or ru == en:
-            continue
-        if ru in m or en in m:
-            continue
-        m[ru] = en
-        m[en] = ru
+        if ru and en and ru != en:
+            add(ru, en)
 
-    return m
+    return {k: tuple(v) for k, v in m.items()}
