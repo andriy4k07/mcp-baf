@@ -347,6 +347,10 @@ class DumpIndex:
                 return False
         return True
 
+    @property
+    def dump_dir(self) -> str:
+        return self._dir
+
     def has_vectors(self) -> bool:
         return self._vectors is not None
 
