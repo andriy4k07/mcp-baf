@@ -146,6 +146,7 @@ class Match:
     line: int     # номер строки (с 1)
     context: str  # строки вокруг совпадения
     score: float = 0.0  # релевантность BM25 (только режим smart)
+    path: str = ""  # rel_path файла относительно дампа ("/"), пусто — неизвестен
 
 
 @dataclass
@@ -154,6 +155,7 @@ class Usage:
 
     module: str
     lines: list[int]
+    path: str = ""  # rel_path файла относительно дампа ("/")
 
 
 @dataclass
@@ -1083,13 +1085,13 @@ class DumpIndex:
             batch = ids[start:start + SCAN_BATCH]
             with self._db_lock:
                 rows = self._require_db().execute(
-                    "SELECT name, content FROM docs WHERE id IN (%s)" % ",".join("?" * len(batch)),
+                    "SELECT name, content, rel_path FROM docs WHERE id IN (%s)" % ",".join("?" * len(batch)),
                     batch,
                 ).fetchall()
-            for doc_name, content in rows:
+            for doc_name, content, rel in rows:
                 lines = [i + 1 for i, ln in enumerate(content.split("\n")) if pattern.search(ln)]
                 if lines:
-                    usages.append(Usage(doc_name, lines))
+                    usages.append(Usage(doc_name, lines, rel))
         usages.sort(key=lambda u: (-len(u.lines), u.module))
         return usages[:limit], len(usages), sum(len(u.lines) for u in usages)
 
@@ -1131,7 +1133,7 @@ class DumpIndex:
                 args,
             ).fetchone()[0]
             hits = db.execute(
-                "SELECT d.name, d.content, -bm25(fts) AS score "
+                "SELECT d.name, d.content, -bm25(fts) AS score, d.rel_path "
                 "FROM fts JOIN docs d ON d.id = fts.rowid "
                 f"WHERE fts MATCH :q AND {filters} "
                 f"ORDER BY {order} LIMIT :limit",
@@ -1146,7 +1148,7 @@ class DumpIndex:
 
         plain_tokens = params.query.lower().split()
         matches = []
-        for name, content, score in hits:
+        for name, content, score, rel in hits:
             lines = content.split("\n")
             line_num = _best_line(lines, plain_tokens)
             if line_num == 0 and len(expanded) > len(tokens):
@@ -1159,6 +1161,7 @@ class DumpIndex:
                     line=line_num,
                     context=_extract_context(lines, line_num - 1),
                     score=score,
+                    path=rel,
                 )
             )
 
@@ -1192,12 +1195,22 @@ class DumpIndex:
                 bm25_keys.append(key)
                 cands[key] = m
         vec_keys = []
-        for ci in vi.search(params.query, HYBRID_TOP, params.category, params.module):
+        vec_hits = vi.search(params.query, HYBRID_TOP, params.category, params.module)
+        # Путь для кандидатов, найденных только векторами (Chunk.doc_id = docs.id).
+        doc_ids = sorted({vi.chunks[ci].doc_id for ci in vec_hits})
+        vec_paths: dict[int, str] = {}
+        if doc_ids:
+            with self._db_lock:
+                vec_paths = dict(self._require_db().execute(
+                    "SELECT id, rel_path FROM docs WHERE id IN (%s)" % ",".join("?" * len(doc_ids)),
+                    doc_ids,
+                ))
+        for ci in vec_hits:
             c = vi.chunks[ci]
             key = (c.module, c.start)
             vec_keys.append(key)
             if key not in cands:
-                cands[key] = Match(c.module, c.start, "", 0.0)
+                cands[key] = Match(c.module, c.start, "", 0.0, vec_paths.get(c.doc_id, ""))
         fused = vx.rrf_fuse([bm25_keys, vec_keys])
 
         top = fused[:RERANK_TOP if self._rerank_url else params.limit]
@@ -1279,15 +1292,15 @@ class DumpIndex:
             batch = ids[start:start + SCAN_BATCH]
             with self._db_lock:
                 rows = {
-                    doc_id: (name, content)
-                    for doc_id, name, content in self._require_db().execute(
-                        "SELECT id, name, content FROM docs WHERE id IN (%s)"
+                    doc_id: (name, content, rel)
+                    for doc_id, name, content, rel in self._require_db().execute(
+                        "SELECT id, name, content, rel_path FROM docs WHERE id IN (%s)"
                         % ",".join("?" * len(batch)),
                         batch,
                     )
                 }
             for doc_id in batch:
-                name, content = rows[doc_id]
+                name, content, rel = rows[doc_id]
                 lines = content.split("\n")
                 for i, line in enumerate(lines):
                     if deadline is not None and time.monotonic() > deadline:
@@ -1312,6 +1325,7 @@ class DumpIndex:
                                     module=name,
                                     line=i + 1,
                                     context=_extract_context(lines, i),
+                                    path=rel,
                                 )
                             )
 

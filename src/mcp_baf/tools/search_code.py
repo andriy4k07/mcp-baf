@@ -127,6 +127,13 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
         )
 
 
+_SKD_REMARK = " (строки — в тексте запросов СКД, не в XML)"
+
+
+def _is_skd(path: str) -> bool:
+    return path.endswith("Template.xml")
+
+
 def _status_line(status: str) -> str:
     return f"\n> {status}\n" if status else ""
 
@@ -141,7 +148,8 @@ def format_usages(
     for u in usages:
         shown = ", ".join(map(str, u.lines[:MAX_USAGE_LINES]))
         more = f" и ещё {len(u.lines) - MAX_USAGE_LINES}" if len(u.lines) > MAX_USAGE_LINES else ""
-        lines.append(f"- {u.module} — {len(u.lines)} (строки {shown}{more})")
+        where = f" — файл `{u.path}`{_SKD_REMARK if _is_skd(u.path) else ''}" if u.path else ""
+        lines.append(f"- {u.module} — {len(u.lines)} (строки {shown}{more}){where}")
     if modules > len(usages):
         lines.append(f"\n> Показано {len(usages)} из {modules} модулей. Увеличьте limit.")
     return "\n".join(lines) + "\n" + _status_line(status)
@@ -173,6 +181,11 @@ def format_search_result(
             lines.append(f"### {m.module} (строка {m.line}, score: {m.score:.3f})")
         else:
             lines.append(f"### {m.module} (строка {m.line})")
+        if m.path:
+            if _is_skd(m.path):
+                lines.append(f"Файл: `{m.path}` (строка {m.line} — в тексте запросов СКД, не в XML)")
+            else:
+                lines.append(f"Файл: `{m.path}`, строка {m.line}")
         context = text(m.context)
         longest_run = max((run.end() - run.start() for run in re.finditer(r"`+", context)), default=0)
         fence = "`" * max(3, longest_run + 1)
