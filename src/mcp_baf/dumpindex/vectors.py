@@ -241,6 +241,8 @@ class VectorIndex:
         self._matrix = None
         # имя модуля -> [(start, end, индекс чанка)] для привязки строки BM25 к методу
         self._by_name: dict[str, list[tuple[int, int, int]]] = {}
+        # поколение DumpIndex, из которого построен индекс (None — ещё не назначено)
+        self.generation: str | None = None
 
     def _key(self, text: str) -> str:
         return chunk_key(self._model, text)
@@ -285,6 +287,8 @@ class VectorIndex:
             if not embed_in_batches(self._url, self._model, list(texts.items()), on_batch, should_stop):
                 return
 
+            if should_stop():  # вытеснен новым поколением: не публикуем и не чистим кэш
+                return
             # Матрица в порядке чанков; заодно чистим устаревшие строки кэша.
             vecs = {}
             uniq = list(set(keys))

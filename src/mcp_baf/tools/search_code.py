@@ -10,6 +10,7 @@ from pydantic import Field
 
 from mcp_baf_audit import AuditWriter
 from mcp_baf.dumpindex import DumpIndex, Match, SearchParams, Usage
+from mcp_baf.dumpindex.subscriptions import find_subscriptions, format_subscriptions
 from mcp_baf.pii import MASKING_NOTE, audit_text, mask_pii_text
 from mcp_baf.tools.common import clamp_limit, traced_text
 
@@ -22,8 +23,8 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
              mask_pii: bool = False) -> None:
     # hybrid появляется в схеме только при включённых эмбеддингах (--embed-url).
     has_vectors = index is not None and index.has_vectors()
-    modes = Literal["smart", "regex", "exact", "usages", "hybrid"] if has_vectors \
-        else Literal["smart", "regex", "exact", "usages"]
+    modes = Literal["smart", "regex", "exact", "usages", "subscriptions", "hybrid"] if has_vectors \
+        else Literal["smart", "regex", "exact", "usages", "subscriptions"]
     hybrid_help = (
         " hybrid — BM25 + векторный поиск по смыслу (RRF, при --rerank-url с реранкером): "
         "запрос можно формулировать естественным языком; результаты — методы."
@@ -43,6 +44,10 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
             "(РегистрНакопления.ТоварыНаСкладах, AccumulationRegisters.Имя) возвращает "
             "модули и схемы компоновки данных (СКД, модуль СхемаКомпоновкиДанных; строки "
             "считаются в тексте запросов схемы), ссылающиеся на объект, со строками и числом ссылок. "
+            "Режим subscriptions — подписки на события с источником Тип.Имя (объект, менеджер, "
+            "набор записей, журнал документов; в т.ч. через все объекты вида и DefinedType): "
+            "событие, обработчик, вид источника, расширение, путь; читает XML выгрузки, "
+            "category/module не применяются. "
             "Работает по локальной выгрузке конфигурации (DumpConfigToFiles). "
             "Фильтруй по category и module для сужения результатов." + hybrid_help + " " + MASKING_NOTE
         ),
@@ -52,7 +57,9 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
         query: Annotated[str, Field(description=(
             "Поисковый запрос. В режиме smart — слова для полнотекстового поиска. "
             "В режиме regex — регулярное выражение (Python re). "
-            "В режиме exact — точная подстрока (регистронезависимо)."
+            "В режиме exact — точная подстрока (регистронезависимо). "
+            "В режимах usages и subscriptions — Тип.Имя (ru/en); для subscriptions можно "
+            "указать вид источника как в XML: DocumentObject.Имя, DocumentJournalManager.Имя."
         ))],
         limit: Annotated[int, Field(description=(
             "Максимальное количество результатов "
@@ -72,7 +79,8 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
             "Режим поиска. smart — полнотекстовый с BM25-ранжированием и поддержкой "
             "BSL-синонимов (по умолчанию). regex — регулярное выражение. "
             "exact — точная подстрока. usages — кто ссылается на объект Тип.Имя "
-            "(модули и СКД; ru/en, ед./мн.ч. типа)." + hybrid_help
+            "(модули и СКД; ru/en, ед./мн.ч. типа). subscriptions — какие подписки на события "
+            "срабатывают для Тип.Имя (без category/module)." + hybrid_help
         ))] = "smart",
     ) -> str:
         effective_limit = clamp_limit(
@@ -82,11 +90,20 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
         async def run() -> str:
             if not query:
                 raise ValueError("query is required")
+            if mode == "subscriptions":
+                if category or module:
+                    raise ValueError("category и module не применяются в mode=subscriptions")
+                found = await asyncio.to_thread(find_subscriptions, index.dump_dir, query)
+                return format_subscriptions(found, query, effective_limit)
+            # Сверка с диском в пределах бюджета: дальше ответ по последнему валидному индексу.
+            await asyncio.to_thread(index.ensure_fresh)
+            # Статус снимаем ДО поиска: сверка, завершившаяся позже, не должна «освежить» старую выдачу.
+            status = index.status_note()
             if mode == "usages":
                 found, modules, hits = await asyncio.to_thread(
                     index.find_usages, query, effective_limit, category, module
                 )
-                return format_usages(found, modules, hits, query)
+                return format_usages(found, modules, hits, query, status=status)
             params = SearchParams(
                 query=query,
                 category=category,
@@ -101,12 +118,14 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
                 return (
                     "Индекс пуст: в директории --dump не найдено .bsl файлов. "
                     "Проверьте путь к выгрузке конфигурации."
+                    + "\n" + _status_line(status)
                 )
 
             return format_search_result(
                 matches, total, query, mode, mask_pii=mask_pii,
                 truncated=getattr(matches, "truncated", False),
                 note=getattr(matches, "note", ""),
+                status=status,
             )
 
         return await traced_text(
@@ -121,7 +140,20 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
         )
 
 
-def format_usages(usages: list[Usage], modules: int, hits: int, query: str) -> str:
+_SKD_REMARK = " (строки — в тексте запросов СКД, не в XML)"
+
+
+def _is_skd(path: str) -> bool:
+    return path.endswith("Template.xml")
+
+
+def _status_line(status: str) -> str:
+    return f"\n> {status}\n" if status else ""
+
+
+def format_usages(
+    usages: list[Usage], modules: int, hits: int, query: str, status: str = "",
+) -> str:
     """Сгруппированный список модулей/СКД со строками и числом ссылок."""
     lines = [f'## Использования "{query}": {modules} модулей, {hits} ссылок', ""]
     if not usages:
@@ -129,15 +161,16 @@ def format_usages(usages: list[Usage], modules: int, hits: int, query: str) -> s
     for u in usages:
         shown = ", ".join(map(str, u.lines[:MAX_USAGE_LINES]))
         more = f" и ещё {len(u.lines) - MAX_USAGE_LINES}" if len(u.lines) > MAX_USAGE_LINES else ""
-        lines.append(f"- {u.module} — {len(u.lines)} (строки {shown}{more})")
+        where = f" — файл `{u.path}`{_SKD_REMARK if _is_skd(u.path) else ''}" if u.path else ""
+        lines.append(f"- {u.module} — {len(u.lines)} (строки {shown}{more}){where}")
     if modules > len(usages):
         lines.append(f"\n> Показано {len(usages)} из {modules} модулей. Увеличьте limit.")
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n" + _status_line(status)
 
 
 def format_search_result(
     matches: list[Match], total: int, query: str, mode: str,
-    mask_pii: bool = False, truncated: bool = False, note: str = "",
+    mask_pii: bool = False, truncated: bool = False, note: str = "", status: str = "",
 ) -> str:
     """Форматирует результаты поиска; при mask_pii код маскируется по regex.
 
@@ -154,14 +187,18 @@ def format_search_result(
         "уточните запрос (category/module) или шаблон."
     )
     if not matches:
-        lines.append("Ничего не найдено." if not truncated else note)
-        return "\n".join(lines) + "\n"
+        lines.append("Ничего не найдено.")
 
     for m in matches:
         if mode in ("smart", "hybrid") and m.score > 0:
             lines.append(f"### {m.module} (строка {m.line}, score: {m.score:.3f})")
         else:
             lines.append(f"### {m.module} (строка {m.line})")
+        if m.path:
+            if _is_skd(m.path):
+                lines.append(f"Файл: `{m.path}` (строка {m.line} — в тексте запросов СКД, не в XML)")
+            else:
+                lines.append(f"Файл: `{m.path}`, строка {m.line}")
         context = text(m.context)
         longest_run = max((run.end() - run.start() for run in re.finditer(r"`+", context)), default=0)
         fence = "`" * max(3, longest_run + 1)
@@ -172,10 +209,12 @@ def format_search_result(
         lines.append(note)
     if hybrid_note:
         lines.append(f"> {hybrid_note}")
-    if total > len(matches):
+    if matches and total > len(matches):
         lines.append(
             f"> Показано {len(matches)} из {total} совпадений. "
             "Уточните поиск или увеличьте limit."
         )
+    if status:
+        lines.append(f"> {status}")
 
     return "\n".join(lines) + "\n"

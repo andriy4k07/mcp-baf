@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import threading
@@ -72,6 +73,16 @@ SCHEMA_VERSION = 8
 # соединения откладывается на сам поток-строитель.
 CLOSE_JOIN_TIMEOUT = 10.0
 
+# Фоновая сверка с диском (issue #185): не чаще раза в REFRESH_TTL секунд
+# (монотонные часы; неудачная попытка тоже считается — без долбёжки при ошибках);
+# вызывающий ждёт её не дольше REFRESH_WAIT, дальше отвечает по прежнему индексу.
+REFRESH_TTL = 15.0
+REFRESH_WAIT = 3.0
+# Короткий таймаут файлового лока в refresh: занято — неудачная попытка, а не зависание.
+REFRESH_LOCK_TIMEOUT = 2.0
+# Сколько раз поиск повторяется, если поколение индекса сменилось посреди него.
+SNAPSHOT_ATTEMPTS = 3
+
 # Окно контекста вокруг найденной строки, в строках с каждой стороны.
 CONTEXT_WINDOW = 2
 
@@ -112,6 +123,14 @@ HYBRID_CONTEXT = 5
 SCAN_BATCH = 100
 
 
+class _Aborted(Exception):
+    """Индекс закрыт во время сборки/refresh: транзакция откатывается."""
+
+
+class _CacheStale(RuntimeError):
+    """Кэш не подходит (схема/корни расширений): нужна полная пересборка."""
+
+
 class Matches(list):
     """Список совпадений; `truncated` — скан прерван по бюджету времени."""
 
@@ -127,6 +146,7 @@ class Match:
     line: int     # номер строки (с 1)
     context: str  # строки вокруг совпадения
     score: float = 0.0  # релевантность BM25 (только режим smart)
+    path: str = ""  # rel_path файла относительно дампа ("/"), пусто — неизвестен
 
 
 @dataclass
@@ -135,6 +155,7 @@ class Usage:
 
     module: str
     lines: list[int]
+    path: str = ""  # rel_path файла относительно дампа ("/")
 
 
 @dataclass
@@ -188,24 +209,29 @@ class DumpIndex:
         self._closed = False
         self._build_error: Exception | None = None
         self._module_count = 0
+        # Сверка с диском (refresh): один фоновый поток, TTL по монотонным часам,
+        # «проверено» — настенное время НАЧАЛА обхода (для status_note).
+        self._refresh_lock = threading.Lock()
+        self._refresh_thread: threading.Thread | None = None
+        self._refresh_error: Exception | None = None
+        self._attempt_mono: float | None = None
+        self._verified_wall: float | None = None
         # rel_dir -> имя расширения из вложенного Configuration.xml;
         # заполняется в _build перед выводом ключей (см. dumpindex.extroots).
         self._ext_roots: dict[str, str] = {}
         self._rerank_url = rerank_url
         self._rerank_model = rerank_model
         self._vectors = None
+        self._vector_thread: threading.Thread | None = None
+        self._vector_args: tuple = ()
         if embed_url:
-            from mcp_baf.dumpindex.vectors import VectorIndex  # numpy нужен только здесь
-
-            self._vectors = VectorIndex(
+            self._vector_args = (
                 embed_url, embed_model,
                 vectors_db_path(dump_dir, cache_dir) if use_cache else "",
             )
+            self._vectors = self._new_vectors()
             if use_cache:
                 os.makedirs(os.path.dirname(self._vectors._db_path), exist_ok=True)
-            threading.Thread(
-                target=self._build_vectors, name="dump-vector-build", daemon=True
-            ).start()
         self._thread = threading.Thread(
             target=self._build, name="dump-index-build", daemon=True
         )
@@ -221,6 +247,7 @@ class DumpIndex:
         try:
             if self._closed:
                 return
+            self._verified_wall = time.time()  # начало обхода диска
             # Карта вложенных корней расширений нужна до вывода любых
             # ключей (и на холодную сборку, и на diff кэша).
             self._ext_roots = discover_extension_roots(self._dir)
@@ -250,17 +277,52 @@ class DumpIndex:
                     logger.warning("Cache is locked, retrying: %s", exc)
                     self._close_db()
         except Exception as exc:  # noqa: BLE001 — ошибка отдаётся из search()
+            logger.error("Index build failed: %r", exc)
             self._build_error = exc
 
-    def _build_vectors(self) -> None:
-        """Векторный индекс строится после готовности FTS: читает модули пачками."""
-        while not self._ready.wait(1.0):
-            if self._closed or self._build_error is not None:
+    def _new_vectors(self):
+        from mcp_baf.dumpindex.vectors import VectorIndex  # numpy нужен только здесь
+
+        return VectorIndex(*self._vector_args)
+
+    def _sync_vectors(self) -> None:
+        """Запускает сборку векторов, если поколение индекса отличается от их поколения.
+
+        Каждое поколение — новый VectorIndex (build одноразовый); кэш vectors.db
+        по хэшу чанка, поэтому эмбеддятся только новые чанки. Без смены поколения
+        ничего не запускается.
+        """
+        if self._vectors is None or self._closed:
+            return
+        with self._db_lock:
+            if self._db is None:
                 return
+            gen = self._generation_locked()
+        old = self._vectors
+        if old.generation == gen:
+            return
+        new = old if old.generation is None else self._new_vectors()
+        new.generation = gen
+        self._vectors = new  # старый сборщик видит «вытеснен» и останавливается
+        prev = self._vector_thread
+        self._vector_thread = threading.Thread(
+            target=self._build_vectors, args=(new, prev), name="dump-vector-build", daemon=True
+        )
+        self._vector_thread.start()
+
+    def _build_vectors(self, vi, prev) -> None:
+        """Векторный индекс строится после готовности FTS: читает модули пачками."""
+        def should_stop() -> bool:
+            return self._closed or self._vectors is not vi
+
+        while prev is not None and prev.is_alive():  # предыдущая сборка должна уйти первой
+            if should_stop():
+                return
+            prev.join(0.2)
 
         def batches():
             last = 0
-            while not self._closed:
+            while not should_stop():
                 with self._db_lock:
                     rows = self._require_db().execute(
                         "SELECT id, name, category, module, content FROM docs "
@@ -271,19 +333,23 @@ class DumpIndex:
                 last = rows[-1][0]
                 yield rows
 
-        self._vectors.build(batches(), lambda: self._closed)
+        vi.build(batches(), should_stop)
 
     def wait_vectors(self, timeout: float | None = None) -> bool:
         """Ждёт готовности векторного индекса; False — не включён, ошибка или таймаут."""
-        vi = self._vectors
-        if vi is None:
+        if self._vectors is None:
             return False
         deadline = None if timeout is None else time.monotonic() + timeout
         # ready ставится только при успехе: ошибку сборки ловим опросом, а не ждём таймаут.
-        while not vi.ready.wait(1.0):
-            if vi.error is not None or (deadline is not None and time.monotonic() >= deadline):
+        # Объект перечитывается: после refresh векторы могут быть пересозданы.
+        while not self._vectors.ready.wait(1.0):
+            if self._vectors.error is not None or (deadline is not None and time.monotonic() >= deadline):
                 return False
         return True
+
+    @property
+    def dump_dir(self) -> str:
+        return self._dir
 
     def has_vectors(self) -> bool:
         return self._vectors is not None
@@ -302,6 +368,9 @@ class DumpIndex:
                 try:
                     self._open_cache_and_diff()
                     self._finish_build(from_cache=True)
+                    return
+                except _Aborted:
+                    self._close_db()  # close() выставил флаг посреди diff
                     return
                 except sqlite3.OperationalError as exc:
                     if "locked" in str(exc):
@@ -338,6 +407,8 @@ class DumpIndex:
             # закрытие). _close_db идемпотентен, если close() успела сама.
             self._close_db()
             return
+        self._attempt_mono = time.monotonic()
+        self._sync_vectors()
         self._ready.set()
         source = "из кэша" if from_cache else "построен"
         self._progress(f"Индекс {source}: {self._module_count} модулей")
@@ -385,11 +456,22 @@ class DumpIndex:
         db.execute(
             "INSERT INTO meta VALUES ('ext_roots', ?)", (self._ext_roots_key(),)
         )
+        self._set_generation(db)
 
-    def _walk_files(self) -> dict[str, _FileState]:
-        """Собирает состояние всех .bsl файлов: rel_path -> (путь, mtime, size)."""
+    def _walk_files(self, strict: bool = False) -> dict[str, _FileState]:
+        """Собирает состояние всех .bsl файлов: rel_path -> (путь, mtime, size).
+
+        strict (refresh): отсутствующий dump или нечитаемый подкаталог — ошибка,
+        иначе вместо диффа последовал бы ложный «все модули удалены».
+        """
         files: dict[str, _FileState] = {}
-        for root, _dirs, names in os.walk(self._dir):
+        if strict and not os.path.isdir(self._dir):
+            raise FileNotFoundError("dump directory is missing")
+
+        def fail(exc: OSError) -> None:
+            raise exc
+
+        for root, _dirs, names in os.walk(self._dir, onerror=fail if strict else None):
             for file_name in names:
                 abs_path = os.path.join(root, file_name)
                 if not (file_name.lower().endswith(".bsl") or _is_template_xml(abs_path)):
@@ -433,13 +515,13 @@ class DumpIndex:
             return extract_dcs_text(data)
         return data.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
-    def _populate(self, db: sqlite3.Connection) -> None:
+    def _populate(self, db: sqlite3.Connection, strict: bool = False) -> None:
         """Создаёт схему и наполняет базу пачками по BUILD_BATCH модулей.
 
         Содержимое держится в памяти только для текущей пачки, а не для
         всего дампа; FTS-строки вставляются из уже записанных docs.
         """
-        files = self._walk_files()
+        files = self._walk_files(strict=True) if strict else self._walk_files()
         self._progress(f"Индексация: найдено {len(files)} модулей...")
         self._create_schema(db)
         names = {rel: resolve_module_name(rel, self._ext_roots) for rel in files}
@@ -475,15 +557,31 @@ class DumpIndex:
                     (first_id,),
                 )
 
-    def _full_build(self) -> None:
+    def _swap_db(self, db: sqlite3.Connection) -> bool:
+        """Подменяет self._db новым соединением, закрывая старое (под _db_lock).
+
+        False — индекс закрыт, db закрыто здесь и не опубликовано.
+        """
+        count = db.execute("SELECT count(*) FROM docs").fetchone()[0]  # ошибка — до подмены
+        with self._db_lock:
+            if self._closed:
+                db.close()  # close() уже отработал — не оставляем живое соединение
+                return False
+            old, self._db = self._db, db
+            if old is not None:
+                old.close()
+            self._module_count = count
+            return True
+
+    def _full_build(self, strict: bool = False) -> None:
         if not self._db_path:
             db = sqlite3.connect(":memory:", check_same_thread=False)
-            self._populate(db)
-            with self._db_lock:
-                if self._closed:
-                    db.close()  # close() уже отработал — не оставляем живое соединение
-                    return
-                self._db = db
+            try:
+                self._populate(db, strict)
+            except BaseException:
+                db.close()
+                raise
+            self._swap_db(db)
             return
 
         # Собираем во временный файл и подменяем им index.db атомарно:
@@ -495,7 +593,7 @@ class DumpIndex:
         try:
             db = sqlite3.connect(tmp_path, check_same_thread=False, timeout=SQLITE_TIMEOUT)
             try:
-                self._populate(db)
+                self._populate(db, strict)
             finally:
                 db.close()
             restrict_file(tmp_path)  # до os.replace: итоговый index.db сразу 0600
@@ -511,12 +609,9 @@ class DumpIndex:
                     os.unlink(tmp_path + suffix)
             raise
 
-        with self._db_lock:
-            if self._closed:
-                return
-            self._db = sqlite3.connect(
-                self._db_path, check_same_thread=False, timeout=SQLITE_TIMEOUT
-            )
+        self._swap_db(sqlite3.connect(
+            self._db_path, check_same_thread=False, timeout=SQLITE_TIMEOUT
+        ))
 
     def _replace_db(self, tmp_path: str) -> None:
         """Атомарно подменяет index.db собранным временным файлом.
@@ -553,6 +648,43 @@ class DumpIndex:
     def _ext_roots_key(self) -> str:
         return json.dumps(self._ext_roots, sort_keys=True, ensure_ascii=False)
 
+    # ── Поколение индекса ──
+
+    @staticmethod
+    def _set_generation(db: sqlite3.Connection) -> None:
+        """Новое случайное поколение; пишется в той же транзакции, что и изменение."""
+        db.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('generation', ?)", (secrets.token_hex(8),)
+        )
+
+    @staticmethod
+    def _generation_of(db: sqlite3.Connection) -> str:
+        row = db.execute("SELECT value FROM meta WHERE key = 'generation'").fetchone()
+        return row[0] if row else ""  # старый кэш без ключа — тоже валиден
+
+    def _generation_locked(self) -> str:
+        # Предусловие: вызывающий держит _db_lock. Читает прямо из базы, поэтому
+        # замечает и изменения, закоммиченные другим процессом на общем кэше.
+        return self._generation_of(self._require_db())
+
+    def _generation(self) -> str:
+        with self._db_lock:
+            return self._generation_locked()
+
+    def _check_cache(self, db: sqlite3.Connection) -> None:
+        version = db.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()
+        if version is None or int(version[0]) != SCHEMA_VERSION:
+            raise _CacheStale(f"cache schema version mismatch: {version}")
+        # Имена модулей зависят от карты вложенных расширений: если манифест
+        # добавили/убрали/переименовали, ключи в кэше устарели целиком.
+        roots = db.execute(
+            "SELECT value FROM meta WHERE key = 'ext_roots'"
+        ).fetchone()
+        if roots is None or roots[0] != self._ext_roots_key():
+            raise _CacheStale("extension roots changed since cache was built")
+
     def _open_cache_and_diff(self) -> None:
         """Открывает кэш и инкрементально применяет изменения файлов."""
         # Всё, что трогает self._db, идёт под _db_lock: close() не закроет
@@ -571,20 +703,15 @@ class DumpIndex:
         db = self._db = sqlite3.connect(
             self._db_path, check_same_thread=False, timeout=SQLITE_TIMEOUT
         )
-        version = db.execute(
-            "SELECT value FROM meta WHERE key = 'schema_version'"
-        ).fetchone()
-        if version is None or int(version[0]) != SCHEMA_VERSION:
-            raise RuntimeError(f"cache schema version mismatch: {version}")
-        # Имена модулей зависят от карты вложенных расширений: если манифест
-        # добавили/убрали/переименовали, ключи в кэше устарели целиком.
-        roots = db.execute(
-            "SELECT value FROM meta WHERE key = 'ext_roots'"
-        ).fetchone()
-        if roots is None or roots[0] != self._ext_roots_key():
-            raise RuntimeError("extension roots changed since cache was built")
+        self._check_cache(db)
+        self._diff_apply(db, self._walk_files())
 
-        on_disk = self._walk_files()
+    def _diff_apply(self, db: sqlite3.Connection, on_disk: dict[str, _FileState]) -> bool:
+        """Применяет diff манифеста к db одной транзакцией; True — что-то изменилось.
+
+        Работает на заданном соединении (старт и refresh). Смена поколения пишется
+        в той же транзакции. При закрытии индекса бросает _Aborted — откат.
+        """
         manifest = {
             rel: (doc_id, mtime_ms, size)
             for doc_id, rel, mtime_ms, size in db.execute(
@@ -602,20 +729,31 @@ class DumpIndex:
         ]
 
         if not (added or deleted or modified):
-            return
+            return False
 
+        def alive() -> None:
+            if self._closed:
+                raise _Aborted
+
+        changed = False
         with db:
             for rel in deleted:
+                alive()
                 doc_id, _, _ = manifest[rel]
                 self._fts_delete(db, doc_id)
                 db.execute("DELETE FROM docs WHERE id = ?", (doc_id,))
+                changed = True
 
             for rel in modified:
+                alive()
                 content = self._read_content(on_disk[rel].abs_path)
-                if content is None:
-                    continue
                 doc_id, _, _ = manifest[rel]
                 self._fts_delete(db, doc_id)
+                changed = True
+                if content is None:
+                    # Больше не СКД / нечитаем: старое содержимое не оставляем.
+                    db.execute("DELETE FROM docs WHERE id = ?", (doc_id,))
+                    continue
                 db.execute(
                     "UPDATE docs SET mtime_ms = ?, size = ?, content = ? "
                     "WHERE id = ?",
@@ -627,6 +765,7 @@ class DumpIndex:
                 )
 
             for rel in added:
+                alive()
                 content = self._read_content(on_disk[rel].abs_path)
                 if content is None:
                     continue
@@ -642,11 +781,131 @@ class DumpIndex:
                     "INSERT INTO fts(rowid, content) VALUES (?, ?)",
                     (cur.lastrowid, content),
                 )
+                changed = True
 
-        logger.info(
-            "Incremental update: added=%d modified=%d deleted=%d",
-            len(added), len(modified), len(deleted),
-        )
+            if changed:
+                self._set_generation(db)
+
+        if changed:  # макеты не-СКД каждый раз выглядят «added», но ничего не меняют
+            logger.info(
+                "Incremental update: added=%d modified=%d deleted=%d",
+                len(added), len(modified), len(deleted),
+            )
+        return changed
+
+    # ── Сверка с диском без перезапуска (issue #185) ──
+
+    def ensure_fresh(self, budget: float = REFRESH_WAIT) -> None:
+        """Запускает сверку с диском (если пора) и ждёт её не дольше budget.
+
+        Single-flight: параллельные вызовы присоединяются к одному refresh.
+        Ошибки не бросаются — они видны в status_note().
+        """
+        if self._closed or not self._ready.is_set():
+            return
+        with self._refresh_lock:
+            thread = self._refresh_thread
+            if thread is None or not thread.is_alive():
+                last = self._attempt_mono
+                if last is not None and time.monotonic() - last < REFRESH_TTL:
+                    return
+                self._attempt_mono = time.monotonic()
+                thread = self._refresh_thread = threading.Thread(
+                    target=self._refresh, name="dump-index-refresh", daemon=True
+                )
+                thread.start()
+        thread.join(budget)
+
+    def status_note(self) -> str:
+        """Одна фраза о свежести индекса для клиента (без ETA и без путей)."""
+        if not self._ready.is_set():
+            return ""
+        if self._verified_wall is None:
+            return "Актуальность индекса не проверялась."
+        at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self._verified_wall))
+        thread = self._refresh_thread
+        if thread is not None and thread.is_alive():
+            return f"Индекс сверяется с диском, результаты по состоянию на {at}."
+        if self._refresh_error is not None:
+            return (
+                f"Проверка актуальности индекса не удалась ({type(self._refresh_error).__name__}), "
+                f"результаты по состоянию на {at} и могут быть устаревшими."
+            )
+        return f"Индекс проверен {at}."
+
+    def _refresh(self) -> None:
+        started = time.time()
+        try:
+            if self._closed:
+                return
+            # Строгий обход: пропавший dump / нечитаемый каталог — ошибка, а не «всё удалено».
+            roots = discover_extension_roots(self._dir)
+            on_disk = self._walk_files(strict=True)
+            if not on_disk and self._module_count > 0:
+                raise RuntimeError("dump walk found no files")
+            # До diff: имена новых файлов зависят от корней, а кэш под новые корни
+            # мог уже перестроить другой процесс.
+            self._ext_roots = roots
+            if self._db_path:
+                self._refresh_file(on_disk)
+            else:
+                self._refresh_memory(on_disk)
+            self._sync_vectors()
+            self._refresh_error = None
+            self._verified_wall = started
+        except _Aborted:
+            pass
+        except Exception as exc:  # noqa: BLE001 — остаётся последний валидный индекс
+            logger.warning("Index refresh failed: %r", exc)
+            self._refresh_error = exc
+        finally:
+            self._attempt_mono = time.monotonic()
+            if self._closed:
+                self._close_db()  # отложенное закрытие, см. close()
+
+    def _refresh_file(self, on_disk: dict[str, _FileState]) -> None:
+        with file_lock(self._db_path + ".lock", timeout=REFRESH_LOCK_TIMEOUT):
+            # Новое соединение обязательно: другой процесс мог os.replace'нуть
+            # index.db, а в перемещённый файл SQLite писать отказывается.
+            db = sqlite3.connect(self._db_path, check_same_thread=False, timeout=SQLITE_TIMEOUT)
+            try:
+                # Не вытеснять грязные страницы до коммита: читатели старого
+                # соединения не должны упираться в наш эксклюзивный лок.
+                db.execute("PRAGMA cache_spill=OFF")
+                try:
+                    self._check_cache(db)
+                except _CacheStale:
+                    db.close()
+                    self._full_build(strict=True)
+                    return
+                self._diff_apply(db, on_disk)
+                if self._generation_of(db) == self._generation():
+                    db.close()  # ничего не изменилось — старое соединение остаётся
+                    with self._db_lock:  # число модулей могло измениться снаружи (другой процесс)
+                        if self._db is not None:
+                            self._module_count = self._db.execute(
+                                "SELECT count(*) FROM docs").fetchone()[0]
+                    return
+                if self._swap_db(db):
+                    db = None
+            finally:
+                if db is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        db.close()
+
+    def _refresh_memory(self, on_disk: dict[str, _FileState]) -> None:
+        stale = False
+        with self._db_lock:
+            db = self._require_db()
+            try:
+                self._check_cache(db)
+            except _CacheStale:
+                stale = True
+            else:
+                if self._diff_apply(db, on_disk):
+                    self._module_count = db.execute("SELECT count(*) FROM docs").fetchone()[0]
+        if stale:
+            self._full_build(strict=True)
 
     @staticmethod
     def _fts_delete(db: sqlite3.Connection, doc_id: int) -> None:
@@ -690,42 +949,41 @@ class DumpIndex:
         # замка после таймаута join подвешивал бы lifespan сервера
         # (await asyncio.to_thread(index.close)) на всю сборку.
         self._closed = True
-        if self._thread.is_alive():
-            self._thread.join(timeout=CLOSE_JOIN_TIMEOUT)
-            if self._thread.is_alive():
-                if self._db_lock.acquire(timeout=CLOSE_JOIN_TIMEOUT):
-                    try:
-                        self._close_db_locked()
-                    finally:
-                        self._db_lock.release()
-                    logger.warning(
-                        "dump index build thread still running after %.0fs; "
-                        "closing anyway (build statements are _db_lock-guarded)",
-                        CLOSE_JOIN_TIMEOUT,
-                    )
-                else:
-                    # Замок удерживает поток-строитель — sqlite3_close под ним
-                    # был бы тем же use-after-free. Освобождение соединения
-                    # откладывается на поток: точки с проверкой _closed под
-                    # _db_lock (_finish_build, _full_build, _open_cache_and_diff)
-                    # закроют его сами, между statement'ами.
-                    logger.warning(
-                        "dump index build thread still running after %.0fs and "
-                        "holds _db_lock; deferring connection close to the "
-                        "builder thread",
-                        CLOSE_JOIN_TIMEOUT,
-                    )
-                return
+        threads = [t for t in (self._thread, self._refresh_thread) if t is not None]
+        for t in threads:  # строитель и refresh: у каждого свой ограниченный join
+            if t.is_alive():
+                t.join(timeout=CLOSE_JOIN_TIMEOUT)
+        if any(t.is_alive() for t in threads):
+            if self._db_lock.acquire(timeout=CLOSE_JOIN_TIMEOUT):
+                try:
+                    self._close_db_locked()
+                finally:
+                    self._db_lock.release()
+                logger.warning(
+                    "dump index build thread still running after %.0fs; "
+                    "closing anyway (build statements are _db_lock-guarded)",
+                    CLOSE_JOIN_TIMEOUT,
+                )
+            else:
+                # Замок удерживает поток-строитель — sqlite3_close под ним
+                # был бы тем же use-after-free. Освобождение соединения
+                # откладывается на поток: точки с проверкой _closed под
+                # _db_lock (_finish_build, _full_build, _open_cache_and_diff)
+                # закроют его сами, между statement'ами.
+                logger.warning(
+                    "dump index build thread still running after %.0fs and "
+                    "holds _db_lock; deferring connection close to the "
+                    "builder thread",
+                    CLOSE_JOIN_TIMEOUT,
+                )
+            return
         self._close_db()
 
     # ── Поиск ──
 
     def search(self, params: SearchParams) -> tuple[list[Match], int]:
         """Ищет совпадения в проиндексированных модулях. Диспетчер по mode."""
-        if not self._ready.is_set():
-            if self._build_error is not None:
-                raise RuntimeError(f"index build failed: {self._build_error}")
-            raise RuntimeError("search index is building, please retry")
+        self._check_ready()
 
         limit = params.limit
         if limit <= 0:
@@ -742,6 +1000,40 @@ class DumpIndex:
             limit=limit,
         )
 
+        return self._snapshot(lambda: self._search_mode(params))
+
+    def _check_ready(self) -> None:
+        if not self._ready.is_set():
+            if self._build_error is not None:
+                # Без текста исключения: в нём может быть абсолютный путь к dump.
+                raise RuntimeError(
+                    f"index build failed ({type(self._build_error).__name__}); "
+                    "details are in server.log"
+                )
+            raise RuntimeError("search index is building, please retry")
+
+    def _snapshot(self, run):
+        """Выполняет поиск на согласованном поколении индекса.
+
+        Поиск берёт _db_lock несколько раз (id, потом пачки), а refresh может
+        подменить поколение между ними. Оптимистично: поколение до и после; если
+        сменилось — результат отбрасывается и поиск повторяется. Исключение при
+        смене поколения (KeyError на пропавшем id, sqlite3.Error) — тоже повтор.
+        """
+        self._check_ready()
+        for _ in range(SNAPSHOT_ATTEMPTS):
+            before = self._generation()
+            try:
+                result = run()
+            except (KeyError, sqlite3.Error):
+                if self._generation() == before:
+                    raise
+                continue
+            if self._generation() == before:
+                return result
+        raise RuntimeError("index was refreshed during the search, please retry")
+
+    def _search_mode(self, params: SearchParams) -> tuple[list[Match], int]:
         if params.mode == "smart":
             return self._search_smart(params)
         if params.mode == "hybrid":
@@ -768,6 +1060,12 @@ class DumpIndex:
     def find_usages(
         self, query: str, limit: int = 50, category: str = "", module: str = "",
     ) -> tuple[list[Usage], int, int]:
+        """Согласованный по поколению индекса вызов _find_usages_once."""
+        return self._snapshot(lambda: self._find_usages_once(query, limit, category, module))
+
+    def _find_usages_once(
+        self, query: str, limit: int = 50, category: str = "", module: str = "",
+    ) -> tuple[list[Usage], int, int]:
         """Модули и СКД, ссылающиеся на объект `Тип.Имя` (ru/en, ед./мн.ч. типа).
 
         Возвращает (usages по убыванию числа ссылок, всего модулей, всего ссылок).
@@ -791,13 +1089,13 @@ class DumpIndex:
             batch = ids[start:start + SCAN_BATCH]
             with self._db_lock:
                 rows = self._require_db().execute(
-                    "SELECT name, content FROM docs WHERE id IN (%s)" % ",".join("?" * len(batch)),
+                    "SELECT name, content, rel_path FROM docs WHERE id IN (%s)" % ",".join("?" * len(batch)),
                     batch,
                 ).fetchall()
-            for doc_name, content in rows:
+            for doc_name, content, rel in rows:
                 lines = [i + 1 for i, ln in enumerate(content.split("\n")) if pattern.search(ln)]
                 if lines:
-                    usages.append(Usage(doc_name, lines))
+                    usages.append(Usage(doc_name, lines, rel))
         usages.sort(key=lambda u: (-len(u.lines), u.module))
         return usages[:limit], len(usages), sum(len(u.lines) for u in usages)
 
@@ -810,12 +1108,10 @@ class DumpIndex:
         synonyms = build_synonym_map()
         match_parts = []
         for tok in tokens:
-            syn = synonyms.get(tok)
-            if syn:
-                match_parts.append(f'("{tok}" OR "{syn}")')
-            else:
-                match_parts.append(f'"{tok}"')
+            alts = (tok, *synonyms.get(tok, ()))
+            match_parts.append("(" + " OR ".join(f'"{a}"' for a in alts) + ")" if len(alts) > 1 else f'"{tok}"')
         match_expr = " AND ".join(match_parts)
+        expanded_query = any(p.startswith("(") for p in match_parts)
 
         filters = (
             "(:category = '' OR d.category = :category) "
@@ -827,6 +1123,11 @@ class DumpIndex:
             "module": params.module,
             "limit": params.limit,
         }
+        order = "bm25(fts)"
+        if expanded_query:
+            # Документы с исходными токенами ранжируются выше найденных только через синоним.
+            args["exact"] = " AND ".join(f'"{t}"' for t in tokens)
+            order = "(d.id IN (SELECT rowid FROM fts WHERE fts MATCH :exact)) DESC, bm25(fts)"
 
         with self._db_lock:
             db = self._require_db()
@@ -836,10 +1137,10 @@ class DumpIndex:
                 args,
             ).fetchone()[0]
             hits = db.execute(
-                "SELECT d.name, d.content, -bm25(fts) AS score "
+                "SELECT d.name, d.content, -bm25(fts) AS score, d.rel_path "
                 "FROM fts JOIN docs d ON d.id = fts.rowid "
                 f"WHERE fts MATCH :q AND {filters} "
-                "ORDER BY bm25(fts) LIMIT :limit",
+                f"ORDER BY {order} LIMIT :limit",
                 args,
             ).fetchall()
 
@@ -847,13 +1148,11 @@ class DumpIndex:
         # документ через синоним, а исходные токены в тексте не встречаются.
         expanded = list(tokens)
         for tok in tokens:
-            syn = synonyms.get(tok)
-            if syn:
-                expanded.append(syn)
+            expanded.extend(synonyms.get(tok, ()))
 
         plain_tokens = params.query.lower().split()
         matches = []
-        for name, content, score in hits:
+        for name, content, score, rel in hits:
             lines = content.split("\n")
             line_num = _best_line(lines, plain_tokens)
             if line_num == 0 and len(expanded) > len(tokens):
@@ -866,6 +1165,7 @@ class DumpIndex:
                     line=line_num,
                     context=_extract_context(lines, line_num - 1),
                     score=score,
+                    path=rel,
                 )
             )
 
@@ -879,12 +1179,14 @@ class DumpIndex:
         bm25 = self._search_smart(
             SearchParams(params.query, params.category, params.module, "smart", HYBRID_TOP)
         )[0]
-        if not vi.ready.is_set():
+        if vi.generation != self._generation() or not vi.ready.is_set():
             out = Matches(bm25[:params.limit])
-            out.note = (
-                f"векторный индекс недоступен: {vi.error}" if vi.error
-                else f"векторный индекс строится: {vi.done}/{vi.total}; показан только BM25"
-            )
+            if vi.generation != self._generation():
+                out.note = "векторный индекс устарел после обновления дампа и перестраивается; показан только BM25"
+            elif vi.error:
+                out.note = f"векторный индекс недоступен: {vi.error}"
+            else:
+                out.note = f"векторный индекс строится: {vi.done}/{vi.total}; показан только BM25"
             return out, len(bm25)
 
         # Кандидат: ключ = (модуль, начало метода) либо (модуль, строка) вне методов.
@@ -897,12 +1199,22 @@ class DumpIndex:
                 bm25_keys.append(key)
                 cands[key] = m
         vec_keys = []
-        for ci in vi.search(params.query, HYBRID_TOP, params.category, params.module):
+        vec_hits = vi.search(params.query, HYBRID_TOP, params.category, params.module)
+        # Путь для кандидатов, найденных только векторами (Chunk.doc_id = docs.id).
+        doc_ids = sorted({vi.chunks[ci].doc_id for ci in vec_hits})
+        vec_paths: dict[int, str] = {}
+        if doc_ids:
+            with self._db_lock:
+                vec_paths = dict(self._require_db().execute(
+                    "SELECT id, rel_path FROM docs WHERE id IN (%s)" % ",".join("?" * len(doc_ids)),
+                    doc_ids,
+                ))
+        for ci in vec_hits:
             c = vi.chunks[ci]
             key = (c.module, c.start)
             vec_keys.append(key)
             if key not in cands:
-                cands[key] = Match(c.module, c.start, "", 0.0)
+                cands[key] = Match(c.module, c.start, "", 0.0, vec_paths.get(c.doc_id, ""))
         fused = vx.rrf_fuse([bm25_keys, vec_keys])
 
         top = fused[:RERANK_TOP if self._rerank_url else params.limit]
@@ -973,7 +1285,8 @@ class DumpIndex:
 
         # Под _db_lock берутся только id и затем пачки содержимого; сам скан
         # (медленный regex) идёт вне замка и не блокирует другие поиски и
-        # close(). Индекс после готовности неизменяем, поэтому id стабильны.
+        # close(). refresh может сменить поколение между взятиями замка —
+        # согласованность обеспечивает _snapshot (повтор поиска).
         with self._db_lock:
             ids = [row[0] for row in self._require_db().execute(sql, args)]
 
@@ -983,15 +1296,15 @@ class DumpIndex:
             batch = ids[start:start + SCAN_BATCH]
             with self._db_lock:
                 rows = {
-                    doc_id: (name, content)
-                    for doc_id, name, content in self._require_db().execute(
-                        "SELECT id, name, content FROM docs WHERE id IN (%s)"
+                    doc_id: (name, content, rel)
+                    for doc_id, name, content, rel in self._require_db().execute(
+                        "SELECT id, name, content, rel_path FROM docs WHERE id IN (%s)"
                         % ",".join("?" * len(batch)),
                         batch,
                     )
                 }
             for doc_id in batch:
-                name, content = rows[doc_id]
+                name, content, rel = rows[doc_id]
                 lines = content.split("\n")
                 for i, line in enumerate(lines):
                     if deadline is not None and time.monotonic() > deadline:
@@ -1016,6 +1329,7 @@ class DumpIndex:
                                     module=name,
                                     line=i + 1,
                                     context=_extract_context(lines, i),
+                                    path=rel,
                                 )
                             )
 

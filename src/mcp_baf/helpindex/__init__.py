@@ -320,7 +320,10 @@ class HelpIndex:
             tokens = self._tokens(query)
         synonyms = build_synonym_map()
         # Префиксный поиск: по началу имени и по частям CamelCase из aliases.
-        terms = ['("' + t + '"* OR "' + synonyms[t] + '"*)' if t in synonyms else '"' + t + '"*' for t in tokens]
+        terms = [
+            "(" + " OR ".join(f'"{a}"*' for a in (t, *synonyms[t])) + ")" if t in synonyms else '"' + t + '"*'
+            for t in tokens
+        ]
         with self._lock:
             self._check()
             # Фраза обычным языком редко совпадает целиком: тогда хватит любого слова.
