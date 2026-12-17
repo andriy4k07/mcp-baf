@@ -694,3 +694,60 @@ def test_iban_column_markers():
     for name in ("IBAN", "НомерСчета", "РасчетныйСчет", "НомерКартки"):
         assert pii._is_pii_name(name)
     assert not pii._is_pii_name("КартаЛояльности")
+
+
+# --- Issue #188: дата народження маскується в Markdown и JSON ------------
+_BIRTH_QUERY_RU = "ВЫБРАТЬ Ф.ДатаРождения КАК ДатаРождения ИЗ Справочник.ФизЛица КАК Ф"
+
+
+@pytest.mark.parametrize("column", ["ДатаРождения", "ДатаНародження"])
+def test_birth_date_column_masked_markdown_and_json(column):
+    from mcp_baf.tools.query import format_query_result, format_query_result_json
+
+    q = f"ВЫБРАТЬ Ф.{column}, Ф.Дата ИЗ Справочник.ФизЛица КАК Ф"
+    r = mask_pii_result(_r([column, "Дата"], [["12.03.1990", "01.02.2026"], [None, "01.02.2026"]]), q)
+    md = format_query_result(r)
+    js = json.loads(format_query_result_json(r))
+    for out in (md, json.dumps(js, ensure_ascii=False)):
+        assert "12.03.1990" not in out and "PII:" in out
+    assert js["rows"][0][0].startswith("PII:") and js["rows"][1][0] is None
+    assert js["rows"][0][1] == "01.02.2026"
+    assert js["masked_columns"] == [column]
+
+
+@pytest.mark.parametrize("query, cols", [
+    # простой алиас (RU и UA)
+    (_BIRTH_QUERY_RU.replace("ДатаРождения КАК ДатаРождения", "ДатаРождения КАК Дата1"), ["Дата1"]),
+    ("ВЫБРАТЬ ФизЛица.ДатаНародження КАК Дата1 ИЗ Справочник.ФизЛица КАК ФизЛица", ["Дата1"]),
+    # lineage через подзапрос
+    ("ВЫБРАТЬ Ф.Дата1 КАК Дата2 ИЗ (ВЫБРАТЬ ФизЛица.ДатаНародження КАК Дата1 "
+     "ИЗ Справочник.ФизЛица КАК ФизЛица) КАК Ф", ["Дата2"]),
+])
+def test_birth_date_alias_and_lineage_masked(query, cols):
+    from mcp_baf.tools.query import format_query_result_json
+
+    r = mask_pii_result(_r(cols, [["12.03.1990"]]), query)
+    assert r["rows"][0][0].startswith("PII:")
+    assert r["masked_columns"] == cols
+    assert "12.03.1990" not in format_query_result_json(r)
+
+
+@pytest.mark.parametrize("column", ["Дата", "ДатаДокумента", "ДатаНачала"])
+def test_document_dates_and_null_not_masked(column):
+    q = f"ВЫБРАТЬ Д.{column} КАК {column} ИЗ Документ.РеализацияТоваров КАК Д"
+    r = mask_pii_result(_r([column], [["01.02.2026"], [None]]), q)
+    assert r["rows"] == [["01.02.2026"], [None]]
+    assert "masked_columns" not in r
+
+
+@pytest.mark.parametrize("column", ["BirthDate", "DateOfBirth", "Employee.BirthDate"])
+def test_english_birth_date_markers_mask(column):
+    assert pii._is_pii_name(column)
+    out = mask_pii_result(_r([column], [["1990-03-12"]]))["rows"][0][0]
+    assert out.startswith("PII:")
+
+
+@pytest.mark.parametrize("column", ["DocumentDate", "UpdateDate", "BirthPlace"])
+def test_english_non_birth_dates_not_masked(column):
+    assert not pii._is_pii_name(column)
+    assert mask_pii_result(_r([column], [["1990-03-12"]]))["rows"][0][0] == "1990-03-12"
