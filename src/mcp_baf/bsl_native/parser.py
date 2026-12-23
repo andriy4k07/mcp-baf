@@ -280,7 +280,9 @@ class Parser:
         try:
             token = self.take()
             if token.kind in {'not','+','-','await'}:
-                node = Node('unary', token, reads=self.expression(6).reads)
+                operand = self.expression(6)
+                signed = token.kind in {'+','-'} and operand.kind == 'literal'
+                node = Node('literal' if signed else 'unary', token, reads=operand.reads)
             elif token.kind == 'new':
                 if self.current.kind == '(':
                     reads = self.arguments()
@@ -323,6 +325,8 @@ class Parser:
                 elif self.current.kind in self.PRECEDENCE and self.PRECEDENCE[self.current.kind] >= minimum:
                     operator = self.take()
                     right = self.expression(self.PRECEDENCE[operator.kind]+1)
+                    if self.PRECEDENCE[operator.kind] == 3 and node.kind == 'literal' and right.kind != 'literal':
+                        self.error(operator, 'Литерал слева от оператора сравнения: поменяйте операнды местами', 'YodaConditions', 'information')
                     node.reads.extend(right.reads)
                     node = Node('binary', operator, reads=node.reads)
                 else:

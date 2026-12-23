@@ -570,3 +570,17 @@ def test_comments_and_strings_do_not_count_as_code():
     items = analyze(src)
     assert [i['code'] for i in items if i['line'] == 2] == ['UnusedLocalVariable']
     assert not [i for i in items if i['code'] == 'UnknownGlobalCall']
+
+
+@pytest.mark.parametrize("condition,columns", [
+    # Поведение и сценарии — 1c-syntax/bsl-language-server#5012 (код не переносился, LGPL).
+    ("0 = Сумма", [8]), ('"да" = Ответ', [11]), ("'20240101' = Дата", [17]), ("Истина = Флаг", [13]),
+    ("-1 = Сумма", [9]), ("0 < Сумма", [8]), ("0 <= Сумма", [8]), ("0 <> Сумма", [8]),
+    ("(0 = Сумма) И (1 = Сумма)", [9, 23]), ("0 = Сумма + Налог", [8]), ("0 = -Сумма", [8]),
+    ("0 = Объект.Метод()", [8]), ("Неопределено = Сумма", [19]), ("NULL = Сумма", [11]),
+    ("Сумма = 0", []), ("0 = 1", []), ("0 = -1", []), ("Истина = Ложь", []),
+    ("Сумма = Неопределено", []), ("0 + Сумма = Налог", []),
+])
+def test_yoda_conditions(condition, columns):
+    found = [d for d in analyze(f"Если {condition} Тогда\nКонецЕсли;") if d['code'] == 'YodaConditions']
+    assert [(d['line'], d['column'], d['level']) for d in found] == [(1, c, 'information') for c in columns]
