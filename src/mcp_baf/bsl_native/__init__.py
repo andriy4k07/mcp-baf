@@ -18,7 +18,7 @@ DIAGNOSTIC_CODES = frozenset({
     'UnusedLocalVariable', 'UnreachableCode', 'EmptyExcept',
     'TrailingWhitespace', 'LineLength',
     'ReservedDeclarationName', 'LatinAndCyrillicSymbolInWord',
-    'UnknownGlobalCall', 'UnknownTypeName',
+    'UnknownGlobalCall', 'UnknownTypeName', 'YodaConditions',
 })
 
 # Курований перелік імен, які лексер BSL приймає як ідентифікатор, але компілятор
