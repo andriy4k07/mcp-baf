@@ -193,3 +193,24 @@ def test_json_format_passes_through_1c_truncated(tmp_path):
     tools, client, _ = setup(tmp_path, {"columns": ["A"], "rows": [[1], [2]], "truncated": True})
     out = json.loads(call(tools, client, query="ВЫБРАТЬ 1", offset=10, format="json"))
     assert out["truncated"] is True and out["next_offset"] == 12
+
+
+@pytest.mark.parametrize("mask_pii", [False, True])
+def test_parameter_type_error_explains_itself(tmp_path, mask_pii):
+    audit = AuditLog(str(tmp_path))
+    body = {"error": "&В: тип значения не подходит", "error_code": "parameter_type"}
+    client = OneCClient(
+        Config(base_url="http://test", mask_pii=mask_pii),
+        httpx.MockTransport(lambda r: httpx.Response(400, json=body)), audit=audit,
+    )
+    tools = {}
+
+    class FakeMCP:
+        def tool(self, **kwargs):
+            return lambda f: tools.setdefault(f.__name__, f)
+
+    query.register(FakeMCP(), client, audit, mask_pii)
+    with pytest.raises(ToolError) as exc:
+        call(tools, client, query="ВЫБРАТЬ 1", parameters={"В": "x"})
+    assert "тип параметра не совпадает" in str(exc.value)
+    assert "validate_query" not in str(exc.value)  # он типов параметров не видит

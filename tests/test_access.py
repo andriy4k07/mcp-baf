@@ -127,6 +127,7 @@ def test_tool_schemas_stripped_via_public_list_tools_without_touching_sdk(tmp_pa
     # Публичный путь: list_tools() — метод MCPServer (источник payload tools/list),
     # input_schema — публичное поле mcp.types.Tool. Приватный _tool_manager
     # не используется; тест падает, если SDK сменит major или эту поверхность.
+    import copy
     import importlib.metadata
     from typing import Annotated, Literal
     from mcp.types import Tool as MCPTool
@@ -157,11 +158,14 @@ def test_tool_schemas_stripped_via_public_list_tools_without_touching_sdk(tmp_pa
         return found
 
     async def scenario():
+        internal = server._tool_manager.get_tool('nested_tool').parameters
+        before = copy.deepcopy(internal)
         listed = await server.list_tools()
         assert titles(listed[0].input_schema) == []
         assert listed[0].input_schema['properties']['limit']['minimum'] == 1
         # Внутренняя схема SDK не мутирована: чистка идёт по копии.
-        assert 'title' in server._tool_manager.get_tool('nested_tool').parameters
+        # Наличие title не проверяем: mcp 2.4 убирает его сам.
+        assert internal == before
         async with Client(server) as session:
             wire = (await session.list_tools()).tools[0].model_dump(by_alias=True, exclude_none=True)
         assert titles(wire['inputSchema']) == []

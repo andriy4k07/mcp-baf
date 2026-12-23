@@ -11,7 +11,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from mcp_baf_audit import AuditWriter
-from mcp_baf.client import OneCClient, OneCError
+from mcp_baf.client import PARAMETER_TYPE_HINT, OneCClient, OneCError
 from mcp_baf.pii import MASKING_NOTE, audit_text, mask_pii_result
 from mcp_baf.tools.common import (
     MAX_TOOL_OUTPUT_CHARS, clamp_limit, escape_pipe, format_cell, traced_text,
@@ -75,13 +75,15 @@ def register(mcp: MCPServer, client: OneCClient, audit: AuditWriter,
             "Сколько строк результата пропустить (пагинация). "
             "Используй вместе с limit, чтобы читать результат порциями: "
             "следующая страница — offset + limit. Это не серверная пагинация: "
-            "1С проходит весь результат и лишь пропускает первые строки, "
+            "1С заново читает и пропускает первые строки, "
             f"поэтому offset ограничен {MAX_QUERY_OFFSET}. "
             "Без УПОРЯДОЧИТЬ ПО порядок строк не гарантирован — для "
             "стабильных страниц в запросе нужен УПОРЯДОЧИТЬ ПО"
         ))] = 0,
         parameters: Annotated[dict[str, Any] | None, Field(description=(
             "Параметры запроса в виде пар ключ-значение. Ключ — имя параметра без амперсанда. "
+            "Тип значения должен совпадать с типом поля: число — JSON-число, дата — ISO 8601; "
+            "ссылку передать нельзя, сравнивай её реквизит (Контрагент.Наименование = &Контрагент). "
             'Пример: {"Контрагент": "ООО Ромашка", "ДатаНачала": "2026-01-01"}'
         ))] = None,
         format: Annotated[Literal["markdown", "json"], Field(description=(
@@ -111,7 +113,10 @@ def register(mcp: MCPServer, client: OneCClient, audit: AuditWriter,
             except OneCError as exc:
                 # Расширение отдаёт обобщённый query_error без имени таблицы/поля;
                 # при --mask-pii код ошибки скрыт, остаётся только статус 400.
-                if "query_error" in str(exc) or "status 400" in str(exc):
+                # Несовпадение типа параметра validate_query не видит.
+                if PARAMETER_TYPE_HINT not in str(exc) and (
+                    "query_error" in str(exc) or "status 400" in str(exc)
+                ):
                     raise OneCError(
                         f"{exc}\nВызовите validate_query — он покажет, какая "
                         "таблица/поле не найдены, с подсказками."

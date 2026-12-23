@@ -43,7 +43,8 @@ def register(mcp: MCPServer, client: OneCClient, audit: AuditWriter,
     )
     async def get_event_log(
         start_date: Annotated[str, Field(description=(
-            "Начало периода в формате ISO 8601 (например 2026-03-01T00:00:00)"
+            "Начало периода в формате ISO 8601 (например 2026-03-01T00:00:00). "
+            "Без него — 7 дней до end_date (или до текущего момента)"
         ))] = "",
         end_date: Annotated[str, Field(
             description="Конец периода в формате ISO 8601"
@@ -115,6 +116,25 @@ def register(mcp: MCPServer, client: OneCClient, audit: AuditWriter,
         )
 
 
+# Даты из ответа уходят агенту как инструкция: принимаем только дату, не произвольный текст.
+_DATE_RE = re.compile(r"[\dT:.\-]{8,32}")
+
+
+def _period_line(r: dict[str, Any]) -> str:
+    """Фактическое окно выборки (расширение 0.7.5+); пусто, если 1С его не сообщила."""
+    start, end = r.get("period_start"), r.get("period_end")
+    if not (isinstance(start, str) and _DATE_RE.fullmatch(start)):
+        return ""
+    line = f"Период: с {start} по "
+    line += end if isinstance(end, str) and _DATE_RE.fullmatch(end) else "текущий момент"
+    if r.get("default_period"):
+        line += (
+            " (start_date не задан — по умолчанию 7 дней до конца периода; "
+            f"для более старых записей задайте start_date или end_date=\"{start}\")"
+        )
+    return line
+
+
 def format_event_log(r: dict[str, Any], mask_pii: bool = False) -> str:
     """Форматирует журнал; при mask_pii телефон/email в полях скрываются.
 
@@ -128,6 +148,8 @@ def format_event_log(r: dict[str, Any], mask_pii: bool = False) -> str:
         return escape_pipe(mask_pii_text(value) if mask_pii else str(value or ""))
 
     lines = ["## Журнал регистрации", ""]
+    if period := _period_line(r):
+        lines.extend([period, ""])
 
     events = r.get("events") or []
     if not events:
@@ -169,8 +191,7 @@ def format_event_log(r: dict[str, Any], mask_pii: bool = False) -> str:
         if isinstance(found, int) and found >= events_count:
             shown += f" из {found}"
         nxt = r.get("next_end_date")
-        # Значение уходит агенту как инструкция: принимаем только дату, не произвольный текст.
-        if isinstance(nxt, str) and re.fullmatch(r"[\dT:.\-]{8,32}", nxt):
+        if isinstance(nxt, str) and _DATE_RE.fullmatch(nxt):
             # 1С отдаёт последние записи периода: продолжение — более старые, через end_date.
             lines.append(
                 f"{shown}. Это не все записи: есть более ранние. Для продолжения вызовите "

@@ -19,7 +19,7 @@ def register(mcp: MCPServer, client: OneCClient, audit: AuditWriter) -> None:
         name="get_object_structure",
         title="Реквизиты и структура объекта",
         description=(
-            "Получить реквизиты, табличные части, измерения, ресурсы, значения перечисления "
+            "Получить реквизиты (включая стандартные: Ссылка, Код, Номер, Дата, Период), табличные части, измерения, ресурсы, значения перечисления "
             "и типы полей объекта метаданных 1С. "
             "Покажет из чего состоит справочник, документ, регистр, перечисление: "
             "какие поля, колонки, свойства, значения. "
@@ -68,6 +68,7 @@ def format_object_structure(obj: dict[str, Any]) -> str:
     attr_sections = [
         ("Измерения", obj.get("dimensions")),
         ("Ресурсы", obj.get("resources")),
+        ("Стандартные реквизиты", obj.get("standardAttributes")),
         ("Реквизиты", obj.get("attributes")),
     ]
     for title, items in attr_sections:

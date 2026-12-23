@@ -75,8 +75,8 @@ def test_object_attributes_carry_structured_type_description():
     # У ОписаниеТипов нет ДлинаСтроки/Точность/Масштаб: обращение даёт 500 (live 0.7.1).
     assert "ТипОписания.ДлинаСтроки" not in helper and "ТипОписания.Точность" not in helper
     body = body_of(source, "ОбъектGET")
-    # Реквизиты шапки, реквизиты ТЧ, измерения и ресурсы — все четыре места.
-    assert body.count("ДобавитьОписаниеТипа(") == 5  # + тип константы
+    # Реквизиты шапки, стандартные, реквизиты ТЧ, измерения и ресурсы — все пять мест.
+    assert body.count("ДобавитьОписаниеТипа(") == 6  # + тип константы
     assert "Строка(Реквизит.Тип)" not in body
     assert "Строка(Измерение.Тип)" not in body
     assert "Строка(Ресурс.Тип)" not in body
@@ -243,3 +243,33 @@ def test_eventlog_cursor_refs_limit_reasons_and_enum_variable():
     text = MODULE.read_text(encoding="utf-8-sig")
     assert "\"next_end_date\"" in text and "limit_reasons" in text
     assert "ЗначенияПеречисления = Новый Массив" in text
+
+
+def test_query_parameters_are_checked_against_field_type():
+    source = MODULE.read_text(encoding="utf-8-sig")
+    body = body_of(source, "ЗапросPOST")
+    assert "Запрос1С.НайтиПараметры()" in body
+    check = body.index("ТипПараметраНеПодходит(ЗначениеПараметра, ТипПоля)")
+    assert check < body.index("Запрос1С.УстановитьПараметр(") < body.index("Запрос1С.Выполнить()")
+    assert '"parameter_type"' in body
+    helper = function_body(source, "Функция ТипПараметраНеПодходит(Значение, ТипПоля)")
+    for name in ("Строка", "Число", "Булево", "Дата", "Массив"):
+        assert f'Тип("{name}")' in helper
+
+
+def test_object_returns_standard_attributes_only_when_supported():
+    body = body_of(MODULE.read_text(encoding="utf-8-sig"), "ОбъектGET")
+    assert 'ЕстьКоллекция(ОбъектМД, "СтандартныеРеквизиты")' in body
+    assert 'Результат.Вставить("standardAttributes", СтандартныеРеквизиты);' in body
+
+
+def test_eventlog_window_is_disclosed_and_anchored_to_end_date():
+    source = MODULE.read_text(encoding="utf-8-sig")
+    body = body_of(source, "ЖурналРегистрацииPOST")
+    assert "КонецОкна = Мин(КонецОкна, Отбор.ДатаОкончания);" in body
+    assert 'Отбор.Вставить("ДатаНачала", КонецОкна - 7 * 86400);' in body
+    for key in ("period_start", "period_end", "default_period"):
+        assert f'Результат.Вставить("{key}"' in body
+    assert body.count('"invalid_date"') == 2
+    parse = function_body(source, "Функция РазобратьДатуОтбора(Значение)")
+    assert 'ГодСтрокой = "0000" ИЛИ ГодСтрокой = "0001"' in parse
