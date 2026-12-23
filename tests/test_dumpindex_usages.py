@@ -74,4 +74,4 @@ def test_dcs_text_searchable_by_smart(idx):
 def test_format_usages_truncation():
     out = format_usages([Usage("Документ.Д.МодульОбъекта", list(range(1, 13)))], 3, 12, "Q.X")
     assert "12 (строки 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 и ещё 2)" in out
-    assert "Показано 1 из 3 модулей" in out
+    assert "Показано 1–1 из 3 модулей" in out
