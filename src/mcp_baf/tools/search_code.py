@@ -82,6 +82,19 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
             "(модули и СКД; ru/en, ед./мн.ч. типа). subscriptions — какие подписки на события "
             "срабатывают для Тип.Имя (без category/module)." + hybrid_help
         ))] = "smart",
+        path: Annotated[str, Field(description=(
+            "Фильтр по пути относительно --dump (как в строке «Файл:» результата, с учётом "
+            "регистра): файл, каталог (Documents/ЗаказПокупателя) или glob (Documents/Заказ*). "
+            "Для smart, regex, exact, usages. Несуществующий путь — ошибка"
+        ))] = "",
+        offset: Annotated[int, Field(ge=0, description=(
+            "Сколько результатов пропустить — продолжение усечённой выдачи "
+            "(значение указано в конце ответа). Для smart, regex, exact, usages"
+        ))] = 0,
+        all_terms: Annotated[bool, Field(description=(
+            "Только для smart: вернуть методы, в теле которых есть все слова запроса "
+            "(целиком, без синонимов). Без него все слова ищутся в пределах модуля"
+        ))] = False,
     ) -> str:
         effective_limit = clamp_limit(
             limit, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT
@@ -90,6 +103,10 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
         async def run() -> str:
             if not query:
                 raise ValueError("query is required")
+            if all_terms and mode != "smart":
+                raise ValueError("all_terms применяется только в mode=smart")
+            if (path or offset) and mode in ("subscriptions", "hybrid"):
+                raise ValueError(f"path и offset не применяются в mode={mode}")
             if mode == "subscriptions":
                 if category or module:
                     raise ValueError("category и module не применяются в mode=subscriptions")
@@ -101,15 +118,18 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
             status = index.status_note()
             if mode == "usages":
                 found, modules, hits = await asyncio.to_thread(
-                    index.find_usages, query, effective_limit, category, module
+                    index.find_usages, query, effective_limit, category, module, path, offset
                 )
-                return format_usages(found, modules, hits, query, status=status)
+                return format_usages(found, modules, hits, query, status=status, offset=offset)
             params = SearchParams(
                 query=query,
                 category=category,
                 module=module,
                 mode=mode,
                 limit=effective_limit,
+                path=path,
+                offset=offset,
+                all_terms=all_terms,
             )
             # Поиск ходит в SQLite и сканирует строки — уводим из event loop.
             matches, total = await asyncio.to_thread(index.search, params)
@@ -126,6 +146,7 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
                 truncated=getattr(matches, "truncated", False),
                 note=getattr(matches, "note", ""),
                 status=status,
+                offset=offset,
             )
 
         return await traced_text(
@@ -136,6 +157,9 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
                 "category": category,
                 "module": module,
                 "limit": effective_limit,
+                "path": audit_text(path),
+                "offset": offset,
+                "all_terms": all_terms,
             },
         )
 
@@ -151,26 +175,39 @@ def _status_line(status: str) -> str:
     return f"\n> {status}\n" if status else ""
 
 
+def _continuation(shown: int, total: int, offset: int, what: str) -> str:
+    """Подсказка продолжения; пусто, если показано всё."""
+    if offset and not shown:
+        return f"> offset={offset} за пределами выдачи: найдено {total} {what}."
+    if total <= offset + shown:
+        return ""
+    return (
+        f"> Показано {offset + 1}–{offset + shown} из {total} {what}. "
+        f"Продолжение: offset={offset + shown} (остальные параметры те же)."
+    )
+
+
 def format_usages(
-    usages: list[Usage], modules: int, hits: int, query: str, status: str = "",
+    usages: list[Usage], modules: int, hits: int, query: str, status: str = "", offset: int = 0,
 ) -> str:
     """Сгруппированный список модулей/СКД со строками и числом ссылок."""
     lines = [f'## Использования "{query}": {modules} модулей, {hits} ссылок', ""]
-    if not usages:
+    if not modules:
         lines.append("Ссылок не найдено.")
     for u in usages:
         shown = ", ".join(map(str, u.lines[:MAX_USAGE_LINES]))
         more = f" и ещё {len(u.lines) - MAX_USAGE_LINES}" if len(u.lines) > MAX_USAGE_LINES else ""
         where = f" — файл `{u.path}`{_SKD_REMARK if _is_skd(u.path) else ''}" if u.path else ""
         lines.append(f"- {u.module} — {len(u.lines)} (строки {shown}{more}){where}")
-    if modules > len(usages):
-        lines.append(f"\n> Показано {len(usages)} из {modules} модулей. Увеличьте limit.")
+    if more_line := _continuation(len(usages), modules, offset, "модулей"):
+        lines.append("\n" + more_line)
     return "\n".join(lines) + "\n" + _status_line(status)
 
 
 def format_search_result(
     matches: list[Match], total: int, query: str, mode: str,
     mask_pii: bool = False, truncated: bool = False, note: str = "", status: str = "",
+    offset: int = 0,
 ) -> str:
     """Форматирует результаты поиска; при mask_pii код маскируется по regex.
 
@@ -184,9 +221,9 @@ def format_search_result(
 
     hybrid_note, note = note, (
         "> Поиск прерван по бюджету времени: результаты неполные, "
-        "уточните запрос (category/module) или шаблон."
+        "уточните запрос (path/category/module) или шаблон."
     )
-    if not matches:
+    if not total:
         lines.append("Ничего не найдено.")
 
     for m in matches:
@@ -209,11 +246,11 @@ def format_search_result(
         lines.append(note)
     if hybrid_note:
         lines.append(f"> {hybrid_note}")
-    if matches and total > len(matches):
-        lines.append(
-            f"> Показано {len(matches)} из {total} совпадений. "
-            "Уточните поиск или увеличьте limit."
-        )
+    if mode == "hybrid":
+        if matches and total > len(matches):
+            lines.append(f"> Показано {len(matches)} из {total} совпадений. Увеличьте limit.")
+    elif more_line := _continuation(len(matches), total, offset, "совпадений"):
+        lines.append(more_line)
     if status:
         lines.append(f"> {status}")
 

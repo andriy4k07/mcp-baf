@@ -165,6 +165,9 @@ class SearchParams:
     module: str = ""    # фильтр по типу модуля, пусто = все
     mode: str = "smart"
     limit: int = 50
+    path: str = ""      # файл, каталог или glob относительно дампа, пусто = все
+    offset: int = 0     # сколько результатов пропустить (продолжение выдачи)
+    all_terms: bool = False  # smart: все слова запроса в одном методе
 
 
 @dataclass
@@ -998,9 +1001,26 @@ class DumpIndex:
             module=nfc(params.module),
             mode=params.mode or "smart",
             limit=limit,
+            path=_clean_path(params.path),
+            offset=max(params.offset, 0),
+            all_terms=params.all_terms,
         )
 
         return self._snapshot(lambda: self._search_mode(params))
+
+    def _check_path(self, path: str) -> None:
+        """Опечатка в path — явная ошибка, а не «ничего не найдено»."""
+        if not path:
+            return
+        with self._db_lock:
+            found = self._require_db().execute(
+                f"SELECT 1 FROM docs d WHERE {_PATH_FILTER} LIMIT 1", {"path": path}
+            ).fetchone()
+        if found is None:
+            raise ValueError(
+                f"path не найден в индексе: {path!r}. Укажите файл, каталог или glob "
+                "относительно --dump с учётом регистра, например CommonModules/Имя или Documents/Заказ*"
+            )
 
     def _check_ready(self) -> None:
         if not self._ready.is_set():
@@ -1034,9 +1054,14 @@ class DumpIndex:
         raise RuntimeError("index was refreshed during the search, please retry")
 
     def _search_mode(self, params: SearchParams) -> tuple[list[Match], int]:
+        self._check_path(params.path)
+        if params.all_terms and params.mode != "smart":
+            raise ValueError("all_terms применяется только в mode=smart")
         if params.mode == "smart":
-            return self._search_smart(params)
+            return self._search_all_terms(params) if params.all_terms else self._search_smart(params)
         if params.mode == "hybrid":
+            if params.path or params.offset:
+                raise ValueError("path и offset не применяются в mode=hybrid")
             if self._vectors is None:
                 raise ValueError("hybrid mode is disabled: start with --embed-url")
             return self._search_hybrid(params)
@@ -1059,12 +1084,15 @@ class DumpIndex:
 
     def find_usages(
         self, query: str, limit: int = 50, category: str = "", module: str = "",
+        path: str = "", offset: int = 0,
     ) -> tuple[list[Usage], int, int]:
         """Согласованный по поколению индекса вызов _find_usages_once."""
-        return self._snapshot(lambda: self._find_usages_once(query, limit, category, module))
+        path = _clean_path(path)
+        return self._snapshot(
+            lambda: self._find_usages_once(query, limit, category, module, path, max(offset, 0)))
 
     def _find_usages_once(
-        self, query: str, limit: int = 50, category: str = "", module: str = "",
+        self, query: str, limit: int, category: str, module: str, path: str, offset: int,
     ) -> tuple[list[Usage], int, int]:
         """Модули и СКД, ссылающиеся на объект `Тип.Имя` (ru/en, ед./мн.ч. типа).
 
@@ -1074,6 +1102,7 @@ class DumpIndex:
             if self._build_error is not None:
                 raise RuntimeError(f"index build failed: {self._build_error}")
             raise RuntimeError("search index is building, please retry")
+        self._check_path(path)
         limit = min(limit if limit > 0 else 50, 500)
         pattern, name = usage_pattern(nfc(query))
         # FTS быстро отсекает модули без имени объекта; точное совпадение — regex ниже.
@@ -1081,8 +1110,8 @@ class DumpIndex:
         with self._db_lock:
             ids = [r[0] for r in self._require_db().execute(
                 "SELECT d.id FROM fts JOIN docs d ON d.id = fts.rowid WHERE fts MATCH :q "
-                "AND (:c = '' OR d.category = :c) AND (:m = '' OR d.module = :m)",
-                {"q": fts, "c": nfc(category), "m": nfc(module)},
+                f"AND (:c = '' OR d.category = :c) AND (:m = '' OR d.module = :m) AND {_PATH_FILTER}",
+                {"q": fts, "c": nfc(category), "m": nfc(module), "path": path},
             )]
         usages: list[Usage] = []
         for start in range(0, len(ids), SCAN_BATCH):
@@ -1096,8 +1125,8 @@ class DumpIndex:
                 lines = [i + 1 for i, ln in enumerate(content.split("\n")) if pattern.search(ln)]
                 if lines:
                     usages.append(Usage(doc_name, lines, rel))
-        usages.sort(key=lambda u: (-len(u.lines), u.module))
-        return usages[:limit], len(usages), sum(len(u.lines) for u in usages)
+        usages.sort(key=lambda u: (-len(u.lines), u.module, u.path))
+        return usages[offset:offset + limit], len(usages), sum(len(u.lines) for u in usages)
 
     def _search_smart(self, params: SearchParams) -> tuple[list[Match], int]:
         """Полнотекстовый поиск с BM25-ранжированием через FTS5."""
@@ -1115,13 +1144,15 @@ class DumpIndex:
 
         filters = (
             "(:category = '' OR d.category = :category) "
-            "AND (:module = '' OR d.module = :module)"
+            f"AND (:module = '' OR d.module = :module) AND {_PATH_FILTER}"
         )
         args = {
             "q": match_expr,
             "category": params.category,
             "module": params.module,
+            "path": params.path,
             "limit": params.limit,
+            "offset": params.offset,
         }
         order = "bm25(fts)"
         if expanded_query:
@@ -1140,7 +1171,7 @@ class DumpIndex:
                 "SELECT d.name, d.content, -bm25(fts) AS score, d.rel_path "
                 "FROM fts JOIN docs d ON d.id = fts.rowid "
                 f"WHERE fts MATCH :q AND {filters} "
-                f"ORDER BY {order} LIMIT :limit",
+                f"ORDER BY {order}, d.id LIMIT :limit OFFSET :offset",
                 args,
             ).fetchall()
 
@@ -1169,6 +1200,61 @@ class DumpIndex:
                 )
             )
 
+        return matches, total
+
+    def _search_all_terms(self, params: SearchParams) -> tuple[Matches, int]:
+        """Методы, в теле которых есть все слова запроса (целиком, без синонимов).
+
+        FTS лишь отбирает модули-кандидаты, без лимита: иначе подходящий метод из
+        модуля с низким BM25 терялся бы до проверки. Порядок — BM25 модуля, затем строка.
+        """
+        from mcp_baf.dumpindex.vectors import chunk_module
+
+        terms = [t for t in params.query.lower().split() if _TOKEN_RE.search(t)]
+        if not terms:
+            return Matches(), 0
+        # Границы слова — как у токенизатора FTS: «_» разделяет токены.
+        patterns = [re.compile(rf"(?<![^\W_]){re.escape(t)}(?![^\W_])") for t in terms]
+        fts = " AND ".join(f'"{t}"' for t in _TOKEN_RE.findall(" ".join(terms)))
+        with self._db_lock:
+            hits = self._require_db().execute(
+                "SELECT d.id, -bm25(fts) FROM fts JOIN docs d ON d.id = fts.rowid "
+                "WHERE fts MATCH :q AND (:category = '' OR d.category = :category) "
+                f"AND (:module = '' OR d.module = :module) AND {_PATH_FILTER} "
+                "ORDER BY bm25(fts), d.id",
+                {"q": fts, "category": params.category, "module": params.module, "path": params.path},
+            ).fetchall()
+
+        matches = Matches()
+        total = 0
+        deadline = time.monotonic() + REGEX_TIME_BUDGET
+        for doc_id, score in hits:
+            if time.monotonic() > deadline:
+                matches.truncated = True
+                break
+            with self._db_lock:
+                name, content, rel = self._require_db().execute(
+                    "SELECT name, content, rel_path FROM docs WHERE id = ?", (doc_id,)
+                ).fetchone() or (None, "", "")
+            if name is None:
+                raise KeyError(doc_id)  # refresh удалил модуль: _snapshot повторит поиск
+            lines = content.split("\n")
+            for start, end, _ in chunk_module(name, content):
+                body = lines[start - 1:end]
+                text = "\n".join(body).lower()
+                if not all(p.search(text) for p in patterns):
+                    continue
+                total += 1
+                if total <= params.offset or len(matches) >= params.limit:
+                    continue
+                # Показываем заголовок метода и самую насыщенную строку внутри него.
+                head = next((i for i, ln in enumerate(body)
+                             if ln.strip() and not ln.lstrip().startswith(("//", "&"))), 0)
+                best = max(_best_line(body, terms) - 1, 0)
+                context = _extract_context(body, best)
+                if head < best - CONTEXT_WINDOW:
+                    context = f"{body[head]}\n    // …\n{context}"
+                matches.append(Match(name, start + best, context, score, rel))
         return matches, total
 
     def _search_hybrid(self, params: SearchParams) -> tuple[list[Match], int]:
@@ -1270,18 +1356,11 @@ class DumpIndex:
         (защита от ReDoS); по исчерпании бюджета возвращаются найденные
         совпадения с `Matches.truncated = True`.
         """
-        where = []
-        args: list[str] = []
-        if params.category:
-            where.append("category = ?")
-            args.append(params.category)
-        if params.module:
-            where.append("module = ?")
-            args.append(params.module)
-        sql = "SELECT id FROM docs"
-        if where:
-            sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY name"
+        sql = (
+            "SELECT d.id FROM docs d WHERE (:category = '' OR d.category = :category) "
+            f"AND (:module = '' OR d.module = :module) AND {_PATH_FILTER} ORDER BY d.name, d.id"
+        )
+        args = {"category": params.category, "module": params.module, "path": params.path}
 
         # Под _db_lock берутся только id и затем пачки содержимого; сам скан
         # (медленный regex) идёт вне замка и не блокирует другие поиски и
@@ -1323,7 +1402,7 @@ class DumpIndex:
                         return matches, total
                     if hit:
                         total += 1
-                        if len(matches) < params.limit:
+                        if total > params.offset and len(matches) < params.limit:
                             matches.append(
                                 Match(
                                     module=name,
@@ -1340,6 +1419,21 @@ class DumpIndex:
         if self._db is None:
             raise RuntimeError("index closed")
         return self._db
+
+
+# Фильтр :path по docs d: точный файл, каталог целиком или glob (* ? [...], «*» берёт и «/»).
+_PATH_FILTER = (
+    "(:path = '' OR d.rel_path = :path OR substr(d.rel_path, 1, length(:path) + 1) = :path || '/' "
+    "OR d.rel_path GLOB :path)"
+)
+
+
+def _clean_path(path: str) -> str:
+    """Приводит path к виду rel_path; абсолютный путь и «..» — ошибка."""
+    clean = path.strip().replace("\\", "/")
+    if clean.startswith("/") or re.match(r"[A-Za-z]:", clean) or ".." in clean.split("/"):
+        raise ValueError("path задаётся относительно каталога --dump, без ведущего «/» и «..»")
+    return clean.removeprefix("./").rstrip("/")
 
 
 def _is_template_xml(abs_path: str) -> bool:
