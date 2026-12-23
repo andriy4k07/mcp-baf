@@ -326,3 +326,18 @@ def test_query_error_body_surfaces_stable_code(tmp_path):
     assert "missing_query" in message and "request_id" in message
     assert "Модуль(" not in message
     asyncio.run(client.aclose())
+
+
+@pytest.mark.parametrize("names", [
+    ["Ссылка", "Код", "Наименование"], ["Ссылка", "Номер", "Дата", "Проведен"],
+    ["Период", "Регистратор", "НомерСтроки", "Активность"], [],
+])
+def test_object_structure_lists_standard_attributes(names):
+    from mcp_baf.tools.object_structure import format_object_structure
+
+    text = format_object_structure({
+        "name": "Х", "attributes": [{"name": "Свой", "type": "Строка"}],
+        **({"standardAttributes": [{"name": n, "type": "Т"} for n in names]} if names else {}),
+    })
+    assert ("## Стандартные реквизиты" in text) is bool(names)
+    assert all(f"**{n}**" in text for n in [*names, "Свой"])
