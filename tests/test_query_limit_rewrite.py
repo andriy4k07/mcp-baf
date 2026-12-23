@@ -104,6 +104,8 @@ def test_handler_keeps_offset_and_falls_back():
     body = body_of(MODULE.read_text(encoding="utf-8-sig"), "ЗапросPOST")
     # Граница покрывает пропускаемые строки страницы и строку сверх неё (truncated).
     assert "ЗапросСОграничением(ТекстЗапроса, Цел(Смещение + Лимит) + 2)" in body
-    fallback = body.index('"limit_rewrite_failed"')
-    restore = body.index("Запрос1С.Текст = ТекстЗапроса;", fallback)
-    assert body.index("РезультатЗапроса = Запрос1С.Выполнить();", restore) > restore
+    saved = body.index("ОшибкаОграничения = ИнформацияОбОшибке();")
+    restore = body.index("Запрос1С.Текст = ТекстЗапроса;", saved)
+    original = body.index("РезультатЗапроса = Запрос1С.Выполнить();", restore)
+    # Запись — после исходного запроса: невалидный запрос даёт одну запись invalid_query, не две.
+    assert body.index('"limit_rewrite_failed"') > original
