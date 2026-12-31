@@ -26,6 +26,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
@@ -85,6 +86,8 @@ SNAPSHOT_ATTEMPTS = 3
 
 # Окно контекста вокруг найденной строки, в строках с каждой стороны.
 CONTEXT_WINDOW = 2
+# Потолок видимой части одной строки контекста: в дампе бывают строки в сотни тысяч символов.
+MAX_CONTEXT_LINE = 500
 
 # Токены для FTS5-запроса: буквы и цифры без подчёркивания — так же
 # сегментирует идентификаторы токенизатор unicode61 самого FTS5.
@@ -168,6 +171,8 @@ class SearchParams:
     path: str = ""      # файл, каталог или glob относительно дампа, пусто = все
     offset: int = 0     # сколько результатов пропустить (продолжение выдачи)
     all_terms: bool = False  # smart: все слова запроса в одном методе
+    # Маскирование ПДн: применяется ДО обрезки строк, иначе разрезанное значение не узнает regex.
+    redact: Callable[[str], str] | None = None
 
 
 @dataclass
@@ -1004,6 +1009,7 @@ class DumpIndex:
             path=_clean_path(params.path),
             offset=max(params.offset, 0),
             all_terms=params.all_terms,
+            redact=params.redact,
         )
 
         return self._snapshot(lambda: self._search_mode(params))
@@ -1021,6 +1027,15 @@ class DumpIndex:
                 f"path не найден в индексе: {path!r}. Укажите файл, каталог или glob "
                 "относительно --dump с учётом регистра, например CommonModules/Имя или Documents/Заказ*"
             )
+
+    def filter_selects_nothing(self, category: str, module: str, path: str = "") -> bool:
+        """Фильтр не отобрал ни одного модуля (один COUNT по docs, без поиска)."""
+        with self._db_lock:
+            return not self._require_db().execute(
+                "SELECT count(*) FROM docs d WHERE (:c = '' OR d.category = :c) "
+                f"AND (:m = '' OR d.module = :m) AND {_PATH_FILTER}",
+                {"c": nfc(category), "m": nfc(module), "path": _clean_path(path)},
+            ).fetchone()[0]
 
     def _check_ready(self) -> None:
         if not self._ready.is_set():
@@ -1072,13 +1087,21 @@ class DumpIndex:
                 lambda line, timeout: pattern.search(line, timeout=timeout) is not None,
                 deadline=time.monotonic() + REGEX_TIME_BUDGET,
                 line_limit=MAX_REGEX_LINE,
+                locate=lambda line: _regex_position(pattern, line),
             )
         if params.mode == "exact":
-            needle = params.query.lower()
+            needle = _fold(params.query)
+            # «ё» в строке влияет на совпадение, только если в запросе есть «е»: не тратим replace зря.
+            # Свёртка вписана в лямбду: лишний вызов на каждую строку дампа заметен.
+            match = (
+                (lambda line, timeout: needle in line.lower().replace("ё", "е")) if "е" in needle
+                else (lambda line, timeout: needle in line.lower())
+            )
             return self._search_line_by_line(
                 params,
-                lambda line, timeout: needle in line.lower(),
+                match,
                 deadline=time.monotonic() + REGEX_TIME_BUDGET,
+                locate=lambda line: _fold(line).find(needle),
             )
         raise ValueError(f"unknown search mode: {params.mode!r}")
 
@@ -1104,9 +1127,9 @@ class DumpIndex:
             raise RuntimeError("search index is building, please retry")
         self._check_path(path)
         limit = min(limit if limit > 0 else 50, 500)
-        pattern, name = usage_pattern(nfc(query))
+        pattern, name = usage_pattern(_yo(nfc(query)))
         # FTS быстро отсекает модули без имени объекта; точное совпадение — regex ниже.
-        fts = " AND ".join(f'"{t}"' for t in _TOKEN_RE.findall(name.lower()))
+        fts = " AND ".join(_fts_group(_spellings(t)) for t in _TOKEN_RE.findall(name.lower()))
         with self._db_lock:
             ids = [r[0] for r in self._require_db().execute(
                 "SELECT d.id FROM fts JOIN docs d ON d.id = fts.rowid WHERE fts MATCH :q "
@@ -1122,7 +1145,7 @@ class DumpIndex:
                     batch,
                 ).fetchall()
             for doc_name, content, rel in rows:
-                lines = [i + 1 for i, ln in enumerate(content.split("\n")) if pattern.search(ln)]
+                lines = [i + 1 for i, ln in enumerate(_yo(content).split("\n")) if pattern.search(ln)]
                 if lines:
                     usages.append(Usage(doc_name, lines, rel))
         usages.sort(key=lambda u: (-len(u.lines), u.module, u.path))
@@ -1136,11 +1159,16 @@ class DumpIndex:
 
         synonyms = build_synonym_map()
         match_parts = []
+        literal_parts = []  # слово запроса в любом написании е/ё, без синонимов
+        found_synonyms: list[str] = []
         for tok in tokens:
-            alts = (tok, *synonyms.get(tok, ()))
-            match_parts.append("(" + " OR ".join(f'"{a}"' for a in alts) + ")" if len(alts) > 1 else f'"{tok}"')
+            spellings = _spellings(tok)
+            alts = dict.fromkeys(s for v in spellings for s in synonyms.get(v, ()))
+            found_synonyms.extend(alts)
+            literal_parts.append(_fts_group(spellings))
+            match_parts.append(_fts_group(dict.fromkeys(
+                [*spellings, *(v for a in alts for v in _spellings(a))])))
         match_expr = " AND ".join(match_parts)
-        expanded_query = any(p.startswith("(") for p in match_parts)
 
         filters = (
             "(:category = '' OR d.category = :category) "
@@ -1155,9 +1183,9 @@ class DumpIndex:
             "offset": params.offset,
         }
         order = "bm25(fts)"
-        if expanded_query:
+        if found_synonyms:
             # Документы с исходными токенами ранжируются выше найденных только через синоним.
-            args["exact"] = " AND ".join(f'"{t}"' for t in tokens)
+            args["exact"] = " AND ".join(literal_parts)
             order = "(d.id IN (SELECT rowid FROM fts WHERE fts MATCH :exact)) DESC, bm25(fts)"
 
         with self._db_lock:
@@ -1177,24 +1205,31 @@ class DumpIndex:
 
         # Расширенный набор токенов — запасной вариант, когда FTS5 нашёл
         # документ через синоним, а исходные токены в тексте не встречаются.
-        expanded = list(tokens)
-        for tok in tokens:
-            expanded.extend(synonyms.get(tok, ()))
-
-        plain_tokens = params.query.lower().split()
+        expanded = [_fold(t) for t in (*tokens, *found_synonyms)]
+        plain_tokens = _fold(params.query).split()
+        words = _words(_fold(t) for t in tokens)
+        synonym_words = _words(_fold(t) for t in found_synonyms)
         matches = []
         for name, content, score, rel in hits:
             lines = content.split("\n")
-            line_num = _best_line(lines, plain_tokens)
-            if line_num == 0 and len(expanded) > len(tokens):
-                line_num = _first_line_with_any(lines, expanded)
-            if line_num == 0:
-                line_num = 1
+            # Целое слово (запроса, затем синонима) важнее вхождения подстрокой.
+            line_num = (
+                _best_word_line(lines, words)
+                or _best_word_line(lines, synonym_words)
+                or _best_line(lines, plain_tokens)
+                or (found_synonyms and _first_line_with_any(lines, expanded))
+                or 1
+            )
             matches.append(
                 Match(
                     module=name,
                     line=line_num,
-                    context=_extract_context(lines, line_num - 1),
+                    context=_extract_context(
+                        lines, line_num - 1,
+                        locate=lambda line: _token_position(
+                            line, (words, synonym_words), (plain_tokens, expanded)),
+                        redact=params.redact,
+                    ),
                     score=score,
                     path=rel,
                 )
@@ -1210,12 +1245,12 @@ class DumpIndex:
         """
         from mcp_baf.dumpindex.vectors import chunk_module
 
-        terms = [t for t in params.query.lower().split() if _TOKEN_RE.search(t)]
+        terms = [t for t in _fold(params.query).split() if _TOKEN_RE.search(t)]
         if not terms:
             return Matches(), 0
-        # Границы слова — как у токенизатора FTS: «_» разделяет токены.
-        patterns = [re.compile(rf"(?<![^\W_]){re.escape(t)}(?![^\W_])") for t in terms]
-        fts = " AND ".join(f'"{t}"' for t in _TOKEN_RE.findall(" ".join(terms)))
+        words = _words(terms)
+        fts = " AND ".join(
+            _fts_group(_spellings(t)) for t in _TOKEN_RE.findall(params.query.lower()))
         with self._db_lock:
             hits = self._require_db().execute(
                 "SELECT d.id, -bm25(fts) FROM fts JOIN docs d ON d.id = fts.rowid "
@@ -1241,8 +1276,8 @@ class DumpIndex:
             lines = content.split("\n")
             for start, end, _ in chunk_module(name, content):
                 body = lines[start - 1:end]
-                text = "\n".join(body).lower()
-                if not all(p.search(text) for p in patterns):
+                text = _fold("\n".join(body))
+                if not all(p.search(text) for _, p in words):
                     continue
                 total += 1
                 if total <= params.offset or len(matches) >= params.limit:
@@ -1250,10 +1285,13 @@ class DumpIndex:
                 # Показываем заголовок метода и самую насыщенную строку внутри него.
                 head = next((i for i, ln in enumerate(body)
                              if ln.strip() and not ln.lstrip().startswith(("//", "&"))), 0)
-                best = max(_best_line(body, terms) - 1, 0)
-                context = _extract_context(body, best)
+                best = max((_best_word_line(body, words) or _best_line(body, terms)) - 1, 0)
+                context = _extract_context(
+                    body, best, locate=lambda line: _token_position(line, (words,), (terms,)),
+                    redact=params.redact)
                 if head < best - CONTEXT_WINDOW:
-                    context = f"{body[head]}\n    // …\n{context}"
+                    header = _extract_context(body, head, 0, redact=params.redact)
+                    context = f"{header}\n    // …\n{context}"
                 matches.append(Match(name, start + best, context, score, rel))
         return matches, total
 
@@ -1263,7 +1301,8 @@ class DumpIndex:
 
         vi = self._vectors
         bm25 = self._search_smart(
-            SearchParams(params.query, params.category, params.module, "smart", HYBRID_TOP)
+            SearchParams(params.query, params.category, params.module, "smart", HYBRID_TOP,
+                         redact=params.redact)
         )[0]
         if vi.generation != self._generation() or not vi.ready.is_set():
             out = Matches(bm25[:params.limit])
@@ -1320,12 +1359,19 @@ class DumpIndex:
             for start, _, text in vx.chunk_module(key[0], source(key[0])):
                 if start == key[1]:
                     return text
-            return m.context or key[0]
+            # Реранкеру — строки целиком, а не обрезанный для выдачи контекст.
+            lines = source(key[0]).split("\n")[max(m.line - 1 - CONTEXT_WINDOW, 0):m.line + CONTEXT_WINDOW]
+            return "\n".join(lines) or m.context or key[0]
 
+        query_tokens = _fold(params.query).split()
+        query_words = _words(_TOKEN_RE.findall(_fold(params.query)))
         for key, score in top:
             m = cands[key]
             if not m.context:
-                m.context = _extract_context(source(key[0]).split("\n"), m.line - 1, HYBRID_CONTEXT)
+                m.context = _extract_context(
+                    source(key[0]).split("\n"), m.line - 1, HYBRID_CONTEXT,
+                    locate=lambda line: _token_position(line, (query_words,), (query_tokens,)),
+                    redact=params.redact)
             m.score = score
         final = [cands[k] for k, _ in top]
         if self._rerank_url and final:
@@ -1348,6 +1394,7 @@ class DumpIndex:
         match: "callable[[str, float | None], bool]",
         deadline: float | None = None,
         line_limit: int | None = None,
+        locate: Callable[[str], int] | None = None,
     ) -> tuple[Matches, int]:
         """Построчный поиск (режимы regex и exact).
 
@@ -1407,7 +1454,8 @@ class DumpIndex:
                                 Match(
                                     module=name,
                                     line=i + 1,
-                                    context=_extract_context(lines, i),
+                                    context=_extract_context(
+                                        lines, i, locate=locate, redact=params.redact),
                                     path=rel,
                                 )
                             )
@@ -1463,10 +1511,105 @@ def _compile_user_regex(pattern: str) -> regex.Pattern[str]:
         raise ValueError(f"invalid regex {pattern!r}: {exc}") from exc
 
 
-def _extract_context(lines: list[str], idx: int, window: int = CONTEXT_WINDOW) -> str:
+def _yo(text: str) -> str:
+    return text.replace("ё", "е").replace("Ё", "Е")
+
+
+def _fold(text: str) -> str:
+    """Единая свёртка для построчных сравнений: регистр и «ё» -> «е»."""
+    return text.lower().replace("ё", "е")
+
+
+def _spellings(token: str) -> list[str]:
+    """Написания слова для FTS: unicode61 различает «е» и «ё», а индекс не перестраиваем.
+
+    Само слово, вариант со всеми «е» и по одному варианту на каждую «ё».
+    """
+    if "е" not in token and "ё" not in token:
+        return [token]
+    base = token.replace("ё", "е")
+    variants = [token, base]
+    if len(base) <= 64:  # дальше вариантов было бы квадратично много текста
+        variants += [base[:i] + "ё" + base[i + 1:] for i, ch in enumerate(base) if ch == "е"]
+    return list(dict.fromkeys(variants))
+
+
+def _fts_group(alternatives) -> str:
+    quoted = [f'"{a}"' for a in alternatives]
+    return quoted[0] if len(quoted) == 1 else "(" + " OR ".join(quoted) + ")"
+
+
+def _words(tokens) -> list[tuple[str, re.Pattern[str]]]:
+    """(слово, шаблон целого слова); границы — как у токенизатора FTS: «_» разделяет."""
+    return [(t, re.compile(rf"(?<![^\W_]){re.escape(t)}(?![^\W_])")) for t in dict.fromkeys(tokens)]
+
+
+def _token_position(line: str, word_groups: tuple, token_groups: tuple) -> int:
+    """Позиция совпадения: сначала целые слова, потом подстроки; -1 — нет.
+
+    Группы внутри каждого вида — по убыванию приоритета.
+    """
+    folded = _fold(line)
+    for words in word_groups:
+        found = [m.start() for _, p in words if (m := p.search(folded))]
+        if found:
+            return min(found)
+    for tokens in token_groups:
+        found = [p for p in (folded.find(t) for t in tokens) if p >= 0]
+        if found:
+            return min(found)
+    return -1
+
+
+def _regex_position(pattern: regex.Pattern[str], line: str) -> int:
+    try:
+        match = pattern.search(line[:MAX_REGEX_LINE], timeout=0.5)
+    except TimeoutError:
+        return -1
+    return match.start() if match else -1
+
+
+def _cap_line(line: str, position: int) -> str:
+    """Окно MAX_CONTEXT_LINE символов, накрывающее position (-1 — с начала строки)."""
+    if len(line) <= MAX_CONTEXT_LINE:
+        return line
+    start = max(0, min(position - MAX_CONTEXT_LINE // 5, len(line) - MAX_CONTEXT_LINE))
+    end = start + MAX_CONTEXT_LINE
+    head = f"…[обрезано {start} симв.]" if start else ""
+    tail = f"…[обрезано {len(line) - end} симв.]" if end < len(line) else ""
+    return head + line[start:end] + tail
+
+
+def _extract_context(
+    lines: list[str], idx: int, window: int = CONTEXT_WINDOW,
+    locate: Callable[[str], int] | None = None,
+    redact: Callable[[str], str] | None = None,
+) -> str:
+    """Строки вокруг idx; длинные обрезаются, locate даёт позицию совпадения в строке idx."""
     start = max(idx - window, 0)
-    end = min(idx + window + 1, len(lines))
-    return "\n".join(lines[start:end])
+    part = lines[start:idx + window + 1]
+    if not any(len(line) > MAX_CONTEXT_LINE for line in part):
+        return "\n".join(part)
+    if redact is not None:
+        part = redact("\n".join(part)).split("\n")
+    return "\n".join(
+        _cap_line(line, locate(line) if locate and start + i == idx else -1)
+        for i, line in enumerate(part)
+    )
+
+
+def _best_word_line(lines: list[str], words: list[tuple[str, re.Pattern[str]]]) -> int:
+    """Как _best_line, но считает только целые слова (0 — ни одного)."""
+    best_line = 0
+    best_score = 0
+    for i, line in enumerate(lines if words else ()):
+        ll = _fold(line)
+        # Дешёвая проверка подстроки до regex: модули бывают на десятки тысяч строк.
+        score = sum(1 for word, pattern in words if word in ll and pattern.search(ll))
+        if score > best_score:
+            best_score = score
+            best_line = i + 1
+    return best_line
 
 
 def _best_line(lines: list[str], tokens: list[str]) -> int:
@@ -1477,7 +1620,7 @@ def _best_line(lines: list[str], tokens: list[str]) -> int:
     best_line = 0
     best_score = 0
     for i, line in enumerate(lines):
-        ll = line.lower()
+        ll = _fold(line)
         score = sum(1 for tok in tokens if tok in ll)
         if score > best_score:
             best_score = score
@@ -1487,7 +1630,7 @@ def _best_line(lines: list[str], tokens: list[str]) -> int:
 
 def _first_line_with_any(lines: list[str], tokens: list[str]) -> int:
     for i, line in enumerate(lines):
-        ll = line.lower()
+        ll = _fold(line)
         if any(tok in ll for tok in tokens):
             return i + 1
     return 0
