@@ -202,3 +202,35 @@ def test_discover_over_streamable_http(tmp_path, monkeypatch):
                 assert wire['ttlMs'] == 30_000 and len(wire['tools']) == 13
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('mode', ['auto', 'legacy'])
+def test_unknown_argument_is_an_error_over_protocol(tmp_path, monkeypatch, mode):
+    server = _server(tmp_path, monkeypatch, list(TOOL_METHODS.values()))
+
+    async def scenario():
+        async with Client(server, mode=mode) as client:
+            result = await client.call_tool('bsl_format', {'src': 'Сообщить(1);', 'scr': 'x'})
+            assert result.is_error and "'scr' (возможно: src)" in result.content[0].text
+            result = await client.call_tool('bsl_format', {'src': 'Сообщить(1);'})
+            assert not result.is_error
+
+    asyncio.run(scenario())
+
+
+def test_search_code_typo_category_is_rejected(tmp_path, monkeypatch):
+    dump = tmp_path / 'dump'
+    dump.mkdir()
+    (dump / 'Module.bsl').write_text('Сообщить(1);', encoding='utf-8')
+    monkeypatch.setattr('mcp_baf.server.OneCClient', lambda config, **kw: OneCClient(
+        config, httpx.MockTransport(lambda r: httpx.Response(200, json={'version': EXPECTED_EXTENSION_VERSION})), **kw))
+    server = create_server(Config(base_url='http://test', cache_dir=str(tmp_path), dump_dir=str(dump)))
+
+    async def scenario():
+        async with Client(server) as client:
+            result = await client.call_tool('search_code', {'query': 'x', 'typo_category': 'Документ'})
+            text = result.content[0].text
+            assert result.is_error and "'typo_category' (возможно: category" in text
+            assert 'Документ' not in text
+
+    asyncio.run(scenario())

@@ -214,3 +214,22 @@ def test_parameter_type_error_explains_itself(tmp_path, mask_pii):
         call(tools, client, query="ВЫБРАТЬ 1", parameters={"В": "x"})
     assert "тип параметра не совпадает" in str(exc.value)
     assert "validate_query" not in str(exc.value)  # он типов параметров не видит
+
+
+@pytest.mark.parametrize("payload", [
+    {"foo": 1}, [], {"columns": [], "rows": None}, {"columns": ["A"]}, "SECRET",
+])
+def test_wrong_envelope_is_an_error_not_no_data(tmp_path, payload):
+    tools, client, _ = setup(tmp_path)
+    client._http._transport = httpx.MockTransport(lambda r: httpx.Response(200, json=payload))
+    with pytest.raises(ToolError) as exc:
+        call(tools, client, query="ВЫБРАТЬ 1")
+    assert "SECRET" not in str(exc.value) and "foo" not in str(exc.value)
+    events = [json.loads(x) for x in (tmp_path / "audit.log").read_text("utf-8").splitlines()]
+    http = [e for e in events if e["event"] == "one_c.http"]
+    assert len(http) == 1 and http[0]["payload"]["error_kind"] == "envelope_error"
+
+
+def test_empty_result_is_still_no_data(tmp_path):
+    tools, client, _ = setup(tmp_path, {"columns": ["A"], "rows": [], "total": 0})
+    assert "Нет данных." in call(tools, client, query="ВЫБРАТЬ 1")
