@@ -41,7 +41,7 @@ mcp-baf — самостійний проєкт. Ця сторінка фікс�
 
 ## Кандидати діагностик `bsl_analyze`
 
-Станом на issue #54 у `bsl_native` тринадцять перевірок (`local-tools.md`): вісім базових плюс `ReservedDeclarationName` (#4904), `LatinAndCyrillicSymbolInWord` (#4900), `UnknownGlobalCall` (#4905), `UnknownTypeName` (#131) і `YodaConditions` (#5012). Нижче — оцінка кандидатів з [1c-syntax/bsl-language-server](https://github.com/1c-syntax/bsl-language-server); його код не переноситься (LGPL-3.0-or-later), запозичуються лише опис поведінки й тестові сценарії. Стан апстриму перевірено через GitHub API 2026-11-11; #4862, #4871 і #5012 — 2026-12-23.
+У `bsl_native` сімнадцять перевірок (`local-tools.md`): вісім базових плюс `ReservedDeclarationName` (#4904), `LatinAndCyrillicSymbolInWord` (#4900), `UnknownGlobalCall` (#4905), `UnknownTypeName` (#131), `YodaConditions` (#5012), `ExtraActualParameters` (#5112), `IncorrectUseOfStrTemplate` (#5126), `StringIndexAccess` (#5121) і `UnusedTempTableField` (#5125). Нижче — оцінка кандидатів з [1c-syntax/bsl-language-server](https://github.com/1c-syntax/bsl-language-server); його код не переноситься (LGPL-3.0-or-later), запозичуються лише опис поведінки й тестові сценарії. Стан апстриму перевірено через GitHub API 2026-11-11; #4862, #4871 і #5012 — 2026-12-23.
 
 | Кандидат | Що перевіряє | Стан апстриму | Вердикт для `bsl_native` | Рекомендація |
 |---|---|---|---|---|
