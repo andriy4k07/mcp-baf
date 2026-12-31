@@ -267,3 +267,91 @@ def test_deeply_nested_form_reported_as_unsafe():
     )
     with pytest.raises(UnsafeXML, match="вложена"):
         formparser.parse_form_xml_data(xml)
+
+
+_FORM_HEAD = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" '
+    'xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.21">\n'
+)
+
+
+def test_command_with_several_actions_keeps_call_types():
+    xml = _FORM_HEAD + """
+  <Commands>
+    <Command name="Провести" id="1">
+      <Action callType="Before">ПровестиДо</Action>
+      <Action callType="After">ПровестиПосле</Action>
+    </Command>
+    <Command name="Обновить" id="2"><Action>Обновить</Action></Command>
+  </Commands>
+</Form>"""
+    form = formparser.parse_form_xml_data(xml)
+    multi, single = form.commands
+    assert multi.actions == ["ПровестиДо", "ПровестиПосле"]
+    assert multi.call_types == ["Before", "After"]
+    assert multi.action == "ПровестиДо"  # совместимость: первая из actions
+    assert single.actions == ["Обновить"] and single.call_types == [""]
+    assert single.action == "Обновить"
+
+
+def test_table_columns_link_to_their_table():
+    xml = _FORM_HEAD + """
+  <ChildItems>
+    <Table name="Список" id="1">
+      <DataPath>Список</DataPath>
+      <AutoCommandBar name="СписокКоманднаяПанель" id="2">
+        <ChildItems><Button name="КнопкаПанели" id="3"/></ChildItems>
+      </AutoCommandBar>
+      <ChildItems>
+        <LabelField name="Номер" id="4">
+          <DataPath>Список.Номер</DataPath>
+          <Title><v8:item><v8:lang>ru</v8:lang><v8:content>Номер</v8:content></v8:item></Title>
+        </LabelField>
+        <ColumnGroup name="Группа" id="5">
+          <ChildItems>
+            <InputField name="Сумма" id="6">
+              <DataPath>Список.Сумма</DataPath>
+              <Title><v8:item><v8:lang>ru</v8:lang><v8:content>Сумма, грн</v8:content></v8:item></Title>
+            </InputField>
+          </ChildItems>
+        </ColumnGroup>
+      </ChildItems>
+    </Table>
+    <LabelField name="ВнеТаблицы" id="7"/>
+  </ChildItems>
+</Form>"""
+    by_name = {e.name: e for e in formparser.parse_form_xml_data(xml).elements}
+    # Колонки и группа колонок ссылаются на таблицу; кнопка панели и поле вне таблицы — нет.
+    assert by_name["Номер"].table == "Список"
+    assert by_name["Группа"].table == "Список"
+    assert by_name["Сумма"].table == "Список"  # вложенная ColumnGroup передаёт таблицу дальше
+    assert by_name["Сумма"].title == "Сумма, грн"
+    assert by_name["КнопкаПанели"].table == ""
+    assert by_name["ВнеТаблицы"].table == ""
+    assert by_name["Список"].table == ""
+    # Колонки не дублируются: каждый элемент встречается один раз.
+    assert len(formparser.parse_form_xml_data(xml).elements) == 6
+
+
+def test_edt_table_columns_link_to_their_table(tmp_path):
+    form = tmp_path / "Form.form"
+    form.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'xmlns:form="http://g5.1c.ru/v8/dt/form">\n'
+        '  <items xsi:type="form:Table">\n'
+        '    <name>Товары</name>\n'
+        '    <items xsi:type="form:FormField">\n'
+        '      <name>Количество</name>\n'
+        '      <title><key>ru</key><value>Кол-во</value></title>\n'
+        '      <type>InputField</type>\n'
+        '    </items>\n'
+        '  </items>\n'
+        '</form:Form>\n',
+        encoding="utf-8",
+    )
+    by_name = {e.name: e for e in formparser.parse_form_xml(str(form)).elements}
+    assert by_name["Количество"].table == "Товары"
+    assert by_name["Количество"].title == "Кол-во"
+    assert by_name["Товары"].table == ""

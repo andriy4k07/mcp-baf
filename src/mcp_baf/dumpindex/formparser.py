@@ -46,12 +46,15 @@ class FormElementInfo:
     title: str = ""
     data_path: str = ""
     events: list[FormHandlerInfo] = field(default_factory=list)
+    table: str = ""  # имя содержащей Table, если элемент — колонка (или группа колонок) таблицы
 
 
 @dataclass
 class FormCommandInfo:
     name: str
-    action: str
+    action: str  # первая из actions
+    actions: list[str] = field(default_factory=list)
+    call_types: list[str] = field(default_factory=list)  # callType каждой actions, "" если нет
 
 
 @dataclass
@@ -215,13 +218,13 @@ def _edt_handlers(elem: ET.Element) -> list[FormHandlerInfo]:
     ]
 
 
-def _edt_items(container: ET.Element) -> list[FormElementInfo]:
+def _edt_items(container: ET.Element, table: str = "") -> list[FormElementInfo]:
     """Плоский список элементов EDT-формы: <items> рекурсивно, включая autoCommandBar."""
     out: list[FormElementInfo] = []
     for c in container:
         local = _local(c)
         if local == "autoCommandBar":
-            out.extend(_edt_items(c))
+            out.extend(_edt_items(c))  # кнопки панели таблицы — не её колонки
         elif local == "items":
             xsi = (c.get(_EDT_XSI) or "").rsplit(":", 1)[-1].removeprefix("Form")
             kind = _edt_text(c, "type") or xsi
@@ -229,11 +232,12 @@ def _edt_items(container: ET.Element) -> list[FormElementInfo]:
             for d in c:
                 if _local(d) == "dataPath":
                     dp = _edt_text(d, "segments")
+            name = _edt_text(c, "name")
             out.append(FormElementInfo(
-                name=_edt_text(c, "name"), type=kind,
-                title=_edt_title(c), data_path=dp, events=_edt_handlers(c),
+                name=name, type=kind,
+                title=_edt_title(c), data_path=dp, events=_edt_handlers(c), table=table,
             ))
-            out.extend(_edt_items(c))
+            out.extend(_edt_items(c, name if kind == "Table" else table))
     return out
 
 
@@ -255,7 +259,10 @@ def _parse_edt_form(root: ET.Element) -> FormInfo:
                 if _local(a) == "action":
                     action = next(
                         (_edt_text(h, "name") for h in a if _local(h) == "handler"), "")
-            form.commands.append(FormCommandInfo(name=_edt_text(c, "name"), action=action))
+            form.commands.append(FormCommandInfo(
+                name=_edt_text(c, "name"), action=action,
+                actions=[action] if action else [], call_types=[""] if action else [],
+            ))
     return form
 
 
@@ -307,8 +314,11 @@ def _parse_form_root_unbounded(root: ET.Element) -> FormInfo:
     return form
 
 
-def _parse_child_items(container: ET.Element) -> list[FormElementInfo]:
-    """Разворачивает <ChildItems> в плоский список элементов (рекурсивно)."""
+def _parse_child_items(container: ET.Element, table: str = "") -> list[FormElementInfo]:
+    """Разворачивает <ChildItems> в плоский список элементов (рекурсивно).
+
+    table — имя Table, в ChildItems которой лежит контейнер (колонки таблицы).
+    """
     elements: list[FormElementInfo] = []
     for child in container:
         local = _local(child)
@@ -317,7 +327,7 @@ def _parse_child_items(container: ET.Element) -> list[FormElementInfo]:
         if local in TRANSPARENT_CONTAINER_TAGS:
             elements.extend(_descend_into_child_items(child))
         elif local in FORM_ELEMENT_TAGS:
-            elements.extend(_parse_element(child))
+            elements.extend(_parse_element(child, table))
         # Неизвестные теги пропускаются без записи.
     return elements
 
@@ -332,9 +342,9 @@ def _descend_into_child_items(container: ET.Element) -> list[FormElementInfo]:
     return elements
 
 
-def _parse_element(elem: ET.Element) -> list[FormElementInfo]:
+def _parse_element(elem: ET.Element, table: str = "") -> list[FormElementInfo]:
     """Разбирает один элемент формы; возвращает его и вложенные элементы."""
-    info = FormElementInfo(name=elem.get("name", ""), type=_local(elem))
+    info = FormElementInfo(name=elem.get("name", ""), type=_local(elem), table=table)
     nested: list[FormElementInfo] = []
 
     for child in elem:
@@ -348,7 +358,9 @@ def _parse_element(elem: ET.Element) -> list[FormElementInfo]:
             # ChildItems сохранят свои события у собственных элементов.
             info.events = _parse_events(child)
         elif local == "ChildItems":
-            nested.extend(_parse_child_items(child))
+            # В ChildItems Table лежат её колонки; вложенные ColumnGroup передают
+            # ту же таблицу дальше.
+            nested.extend(_parse_child_items(child, info.name if info.type == "Table" else table))
         elif local in TRANSPARENT_CONTAINER_TAGS:
             # Например, Table с <AutoCommandBar><ChildItems>...</ChildItems>
             # — кнопки панели всплывают в плоский список.
@@ -365,11 +377,18 @@ def _parse_commands(container: ET.Element) -> list[FormCommandInfo]:
         name = child.get("name", "")
         if not name:
             continue
-        action = ""
+        # Несколько <Action> — у команд расширений формы с callType (Before/After/Override).
+        actions: list[str] = []
+        call_types: list[str] = []
         for sub in child:
-            if _local(sub) == "Action":
-                action = (sub.text or "").strip()
-        commands.append(FormCommandInfo(name=name, action=action))
+            text = (sub.text or "").strip()
+            if _local(sub) == "Action" and text:
+                actions.append(text)
+                call_types.append(sub.get("callType", ""))
+        commands.append(FormCommandInfo(
+            name=name, action=actions[0] if actions else "",
+            actions=actions, call_types=call_types,
+        ))
     return commands
 
 
