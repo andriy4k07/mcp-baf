@@ -167,8 +167,8 @@ def create_server(config: Config) -> MCPServer:
     )
 
     # Стабильный порядок регистрации; локальные инструменты не требуют базы.
-    metadata.register(mcp, client, audit)
-    object_structure.register(mcp, client, audit)
+    metadata.register(mcp, client, audit, config.dump_dir)
+    object_structure.register(mcp, client, audit, config.dump_dir)
     query.register(mcp, client, audit, config.mask_pii)
     if index is not None:
         search_code.register(mcp, index, audit, config.mask_pii)

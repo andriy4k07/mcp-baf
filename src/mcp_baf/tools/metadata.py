@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from typing import Annotated, Any
 from urllib.parse import quote
@@ -11,6 +13,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from mcp_baf_audit import AuditWriter
+from mcp_baf.dumpindex.metaparser import suggest_objects
 from mcp_baf.dumpindex.modulenames import nfc
 from mcp_baf.client import OneCClient, OneCError
 from mcp_baf.tools.common import canonical_kind, traced_text, truncate_output
@@ -74,8 +77,12 @@ NOISE_SUFFIXES = ("ПрисоединенныеФайлы", "Присоедин�
 # конфигурации агент быстро увидел актуальный состав.
 TREE_CACHE_TTL_SEC = 30.0
 
+logger = logging.getLogger(__name__)
 
-def register(mcp: MCPServer, client: OneCClient, audit: AuditWriter) -> None:
+
+def register(
+    mcp: MCPServer, client: OneCClient, audit: AuditWriter, dump_dir: str = ""
+) -> None:
     # Кэш на экземпляр сервера: общий для всех вызовов инструмента.
     cache: dict[str, Any] = {}
 
@@ -102,18 +109,25 @@ def register(mcp: MCPServer, client: OneCClient, audit: AuditWriter) -> None:
     ) -> str:
         async def run() -> str:
             nonlocal filter
+            term = filter
             filter = canonical_kind(filter, "ru_pl")  # Довідники/Catalogs -> Справочники
-            tree = await load_tree(client, cache, filter)
-            filter_noise(tree)
-
-            if filter:
+            try:
+                tree = await load_tree(client, cache, filter)
+                filter_noise(tree)
                 # Неизвестный filter — ошибка контракта, а не пустой документ:
                 # молчаливый пустой ответ агент принимает за «объектов нет».
-                if filter not in tree:
+                if filter and filter not in tree:
                     allowed = ", ".join(sorted(tree)) or "нет данных"
                     raise ValueError(
                         f"filter {filter!r} не найден. Допустимые значения: {allowed}"
                     )
+            except ValueError as exc:
+                hint = await synonym_hint(dump_dir, term) if dump_dir and filter else ""
+                if not hint:
+                    raise
+                raise ValueError(f"{exc}{hint}") from exc
+
+            if filter:
                 return truncate_output(format_metadata_tree({filter: tree[filter]}))
 
             # Без фильтра — только названия категорий и количество объектов.
@@ -122,6 +136,18 @@ def register(mcp: MCPServer, client: OneCClient, audit: AuditWriter) -> None:
         return await traced_text(
             audit, "get_metadata_tree", run, args={"filter": filter}
         )
+
+
+async def synonym_hint(dump_dir: str, term: str) -> str:
+    """Подсказка по бизнес-термину вместо категории («Товар»); '' если нечего предложить."""
+    try:
+        found = await asyncio.to_thread(suggest_objects, dump_dir, term, NOISE_SUFFIXES)
+    except Exception as exc:  # noqa: BLE001 — подсказка не должна заслонить саму ошибку
+        logger.warning("metadata synonym hint failed: %s", exc)
+        return ""
+    if not found:
+        return ""
+    return "\nВозможно, вы имели в виду: " + "; ".join(found)
 
 
 async def load_tree(
