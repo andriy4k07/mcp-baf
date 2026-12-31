@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import re
 
-from mcp_baf.bsl_native.lexer import Diagnostic, lex
+from mcp_baf.bsl_native.lexer import IDENTIFIER, Diagnostic, lex
 from mcp_baf.bsl_native.global_context import GLOBAL_CALLS, METADATA_TYPE_PREFIXES
 from mcp_baf.bsl_native.parser import ParseFailure, Parser
+from mcp_baf.bsl_native.querytemp import unused_temp_table_fields
 
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 DIAGNOSTIC_CODES = frozenset({
@@ -19,6 +20,8 @@ DIAGNOSTIC_CODES = frozenset({
     'TrailingWhitespace', 'LineLength',
     'ReservedDeclarationName', 'LatinAndCyrillicSymbolInWord',
     'UnknownGlobalCall', 'UnknownTypeName', 'YodaConditions',
+    'ExtraActualParameters', 'IncorrectUseOfStrTemplate', 'StringIndexAccess',
+    'UnusedTempTableField',
 })
 
 # Курований перелік імен, які лексер BSL приймає як ідентифікатор, але компілятор
@@ -296,7 +299,98 @@ def _unknown_types(tokens, dead_lines, known_types=None):
     return result
 
 
-def _inspect(source, known_types=None):
+def _extra_parameters(parser, dead_lines):
+    """Спека bsl-language-server#5112: только однозначное объявление этого модуля."""
+    result = []
+    for token in parser.bare_calls:
+        declarations = parser.signatures.get(token.text.casefold(), ())
+        if len(declarations) != 1 or token.line in dead_lines or declarations[0][0].line in dead_lines:
+            continue
+        allowed, spans = declarations[0][1], parser.call_arguments[token.start]
+        if len(spans) > allowed:
+            extra = parser.tokens[spans[allowed][0]]
+            result.append(Diagnostic(
+                'ExtraActualParameters',
+                f'Лишние фактические параметры в вызове «{token.text}»: допустимо {allowed}, передано {len(spans)}',
+                extra.line, extra.column, 'error'))
+    return result
+
+
+# %% — экранированный процент; %(1) — маркер, за которым идёт цифра.
+_PLACEHOLDER = re.compile(r'%(?:%|\((\d+)\)|(\d+))')
+
+
+def _str_template(parser, dead_lines):
+    """Базовая часть bsl-language-server#5126: только шаблон-литерал прямо в вызове."""
+    result = []
+    for token in parser.bare_calls:
+        name = token.text.casefold()
+        if name not in {'стршаблон', 'strtemplate'} or name in parser.declared or token.line in dead_lines:
+            continue
+        spans = parser.call_arguments[token.start]
+        if not spans or spans[0][1] - spans[0][0] != 1 or parser.tokens[spans[0][0]].kind != 'string':
+            continue
+        first, *rest = parser.tokens[spans[0][0]].text[1:-1].split('\n')
+        template = '\n'.join([first] + [x.lstrip()[1:] for x in rest if x.lstrip().startswith('|')])
+        numbers = [int(m[1] or m[2]) for m in _PLACEHOLDER.finditer(template) if m[1] or m[2]]
+        if any(not 1 <= n <= 10 for n in numbers):
+            continue
+        expected, passed = max(numbers, default=0), len(spans) - 1
+        # Пустые хвостовые аргументы лишними не считаем.
+        filled = max((i for i, (a, b) in enumerate(spans) if a != b), default=0)
+        if passed < expected or filled > expected:
+            result.append(Diagnostic(
+                'IncorrectUseOfStrTemplate',
+                f'СтрШаблон: шаблон ожидает параметров: {expected}, передано: {passed}',
+                token.line, token.column))
+    return result
+
+
+_FORM_COLLECTION = frozenset({'элементы', 'items'})
+_THIS_FORM = frozenset({'этаформа', 'этотобъект', 'thisform', 'thisobject'})
+
+
+def _string_index(tokens, dead_lines, form_elements):
+    """Подмножество bsl-language-server#5121: Элементы["ИзвестныйЭлемент"]."""
+    known = {name.casefold() for name in form_elements}
+    code = [t for t in tokens if t.kind not in {'comment', 'annotation', 'directive'}]
+    # Параметр или переменная с именем коллекции перекрывает элементы формы.
+    shadowed, hits, scope, methods, declaring = set(), [], 0, 0, None
+    for i, token in enumerate(code):
+        if token.kind in {'procedure', 'function'}:
+            methods += 1
+            scope, declaring = methods, ')'
+        elif token.kind in {'endprocedure', 'endfunction'}:
+            scope = 0
+        elif token.kind == 'var':
+            declaring = ';'
+        elif token.kind == declaring:
+            declaring = None
+        word = token.text.casefold()
+        if token.kind != 'identifier' or word not in _FORM_COLLECTION:
+            continue
+        previous = code[i - 1].kind if i else None
+        if previous != '.':
+            if declaring or previous in {'each', 'for'} or code[i + 1].kind == '=':
+                shadowed.add((scope, word))
+        elif code[i - 2].text.casefold() not in _THIS_FORM or (i > 2 and code[i - 3].kind == '.'):
+            continue
+        if (code[i + 1].kind == '[' and code[i + 2].kind == 'string' and code[i + 3].kind == ']'
+                and token.line not in dead_lines):
+            hits.append((scope, None if previous == '.' else word, code[i + 2]))
+    result = []
+    for scope, word, literal in hits:
+        name = literal.text[1:-1]
+        if ({(scope, word), (0, word)} & shadowed
+                or not IDENTIFIER.fullmatch(name) or name.casefold() not in known):
+            continue
+        result.append(Diagnostic(
+            'StringIndexAccess', f'Обращайтесь к элементу формы через точку: Элементы.{name}',
+            literal.line, literal.column, 'information'))
+    return result
+
+
+def _inspect(source, known_types=None, form_elements=None, diagnostic_codes=None):
     if not source.strip():
         raise ValueError('src должен содержать текст BSL, а не пустую строку')
     if len(source.encode('utf-8')) > MAX_SOURCE_BYTES:
@@ -319,6 +413,13 @@ def _inspect(source, known_types=None):
             diagnostics.extend(_semantic(nodes, conditional, dynamic_eval, dead_lines))
             diagnostics.extend(_unknown_calls(parser, dead_lines))
             diagnostics.extend(_unknown_types(tokens, dead_lines, known_types))
+            diagnostics.extend(_extra_parameters(parser, dead_lines))
+            diagnostics.extend(_str_template(parser, dead_lines))
+            if form_elements:
+                diagnostics.extend(_string_index(tokens, dead_lines, form_elements))
+            # Выключена по умолчанию: только по явному запросу кода.
+            if diagnostic_codes and 'UnusedTempTableField' in diagnostic_codes:
+                diagnostics.extend(d for d in unused_temp_table_fields(tokens) if d.line not in dead_lines)
         diagnostics.extend(parser.diagnostics)
     # Строковые литералы, включая продолжения, должны сохраняться побайтно.
     protected = set()
@@ -336,8 +437,9 @@ def _inspect(source, known_types=None):
     return tokens, parser, diagnostics
 
 
-def analyze(source: str, known_types=None) -> list[dict]:
-    return [diagnostic.as_dict() for diagnostic in _inspect(source, known_types)[2]]
+def analyze(source: str, known_types=None, form_elements=None, diagnostic_codes=None) -> list[dict]:
+    diagnostics = _inspect(source, known_types, form_elements, diagnostic_codes)[2]
+    return [diagnostic.as_dict() for diagnostic in diagnostics]
 
 
 def format_source(source: str) -> str:
