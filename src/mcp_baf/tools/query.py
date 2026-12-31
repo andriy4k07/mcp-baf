@@ -42,6 +42,15 @@ def query_keyword(query: str) -> str:
     return match.group(0).upper() if match else ""
 
 
+def _is_query_envelope(result: Any) -> bool:
+    """Расширение всегда отдаёт columns и rows списками, даже для пустой выборки."""
+    return (
+        isinstance(result, dict)
+        and isinstance(result.get("columns"), list)
+        and isinstance(result.get("rows"), list)
+    )
+
+
 def register(mcp: MCPServer, client: OneCClient, audit: AuditWriter,
              mask_pii: bool = False) -> None:
     @mcp.tool(
@@ -109,7 +118,7 @@ def register(mcp: MCPServer, client: OneCClient, audit: AuditWriter,
                 body["parameters"] = parameters
 
             try:
-                result = await client.post("/query", body)
+                result = await client.post("/query", body, check=_is_query_envelope)
             except OneCError as exc:
                 # Расширение отдаёт обобщённый query_error без имени таблицы/поля;
                 # при --mask-pii код ошибки скрыт, остаётся только статус 400.

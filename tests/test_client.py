@@ -519,3 +519,29 @@ def test_error_code_hint_survives_mask_pii(tmp_path):
         assert "объект или форма" not in str(exc)
     else:
         raise AssertionError("expected OneCError")
+
+
+@pytest.mark.parametrize("body, expected", [
+    ({"error": "Form not found"}, "Form not found"),
+    ({"error": "Object not found"}, "Object not found"),
+    ({"error": "filter: неизвестная коллекция метаданных: Іваненко"},
+     "filter: неизвестная коллекция метаданных"),
+    ({"error": "Form not found: Іваненко"}, "приховано"),
+    ({"error": ["Іваненко"]}, "приховано"),
+    (["Іваненко"], "приховано"),
+    ("Іваненко", "приховано"),
+])
+def test_mask_pii_shows_only_constant_phrases(tmp_path, body, expected):
+    client = _client(tmp_path, lambda request: httpx.Response(404, json=body),
+                     mask_pii=True, retry_attempts=0)
+
+    async def scenario():
+        try:
+            await client.get("/x")
+        finally:
+            await client.aclose()
+
+    with pytest.raises(OneCError) as error:
+        asyncio.run(scenario())
+    assert expected in str(error.value)
+    assert "Іваненко" not in str(error.value)

@@ -7,6 +7,7 @@ import contextlib
 import json
 import re
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -64,6 +65,10 @@ _CODE_HINTS = {
     "parameter_type": PARAMETER_TYPE_HINT,
     "invalid_date": "дата в ISO 8601, например 2026-03-01 или 2026-03-01T00:00:00; годы 0000 и 0001 не принимаются",
 }
+# Постоянные фразы расширения без данных базы: видны и при --mask-pii, иначе
+# инструменты не отличат форму от объекта и не узнают неизвестную категорию.
+_SAFE_DETAILS = ("Object not found", "Form not found")
+_SAFE_PREFIX = "filter: неизвестная коллекция метаданных"
 _ERROR_CODE_RE = re.compile(r'"error_code"\s*:\s*"(\w+)"')
 
 # Транспортные ошибки, после которых запрос заведомо не дошёл до 1С. ReadTimeout
@@ -160,6 +165,14 @@ class OneCClient:
             self._audit.write(
                 "pii.error_text", endpoint=endpoint, error_text=full,
             )
+        try:
+            error = json.loads(raw)["error"]
+        except (ValueError, TypeError, KeyError):
+            return MASKED_ERROR_PHRASE
+        if error in _SAFE_DETAILS:
+            return error
+        if isinstance(error, str) and error.startswith(_SAFE_PREFIX + ":"):
+            return _SAFE_PREFIX  # само значение отбрасываем
         return MASKED_ERROR_PHRASE
 
     async def get(self, endpoint: str, *, idempotent: bool | None = None) -> Any:
@@ -167,7 +180,8 @@ class OneCClient:
         return await self._do("GET", endpoint, idempotent=idempotent)
 
     async def post(
-        self, endpoint: str, body: Any, *, idempotent: bool | None = None
+        self, endpoint: str, body: Any, *, idempotent: bool | None = None,
+        check: Callable[[Any], bool] | None = None,
     ) -> Any:
         """POST-запрос к эндпоинту 1С с JSON-телом и разбором JSON-ответа.
 
@@ -175,8 +189,10 @@ class OneCClient:
         поэтому POST здесь идемпотентен. Для будущих пишущих эндпоинтов
         передайте idempotent=False: повторов не будет (если явно не включены
         mcp_baf_RETRY_NON_IDEMPOTENT).
+
+        check — проверка структуры ответа 200; отказ даёт envelope_error.
         """
-        return await self._do("POST", endpoint, body, idempotent=idempotent)
+        return await self._do("POST", endpoint, body, idempotent=idempotent, check=check)
 
     async def _do(
         self,
@@ -185,6 +201,7 @@ class OneCClient:
         body: Any = None,
         *,
         idempotent: bool | None = None,
+        check: Callable[[Any], bool] | None = None,
     ) -> Any:
         kwargs: dict[str, Any] = {}
         if body is not None:
@@ -222,6 +239,13 @@ class OneCClient:
                         attempts += 1
                         try:
                             result = await self._attempt(method, endpoint, kwargs, state)
+                            # Проверка здесь, чтобы отказ попал в то же событие one_c.http.
+                            if check is not None and not check(result):
+                                state["error_kind"] = "envelope_error"
+                                raise OneCError(
+                                    f"ответ 1С на {endpoint} не похож на ответ расширения "
+                                    "mcp-baf: проверьте --base, прокси и версию расширения"
+                                )
                             return result
                         except _RetryableOneCError:
                             # state["error_kind"] уже выставлен попыткой; аудит покажет
