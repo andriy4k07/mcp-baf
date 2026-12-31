@@ -120,7 +120,9 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
                 found, modules, hits = await asyncio.to_thread(
                     index.find_usages, query, effective_limit, category, module, path, offset
                 )
-                return format_usages(found, modules, hits, query, status=status, offset=offset)
+                return format_usages(
+                    found, modules, hits, query, status=status, offset=offset,
+                    empty_filter="" if modules else await empty_filter_note())
             params = SearchParams(
                 query=query,
                 category=category,
@@ -130,6 +132,7 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
                 path=path,
                 offset=offset,
                 all_terms=all_terms,
+                redact=mask_pii_text if mask_pii else None,
             )
             # Поиск ходит в SQLite и сканирует строки — уводим из event loop.
             matches, total = await asyncio.to_thread(index.search, params)
@@ -147,7 +150,19 @@ def register(mcp: MCPServer, index: DumpIndex, audit: AuditWriter,
                 note=getattr(matches, "note", ""),
                 status=status,
                 offset=offset,
+                empty_filter="" if total else await empty_filter_note(),
             )
+
+        async def empty_filter_note() -> str:
+            if not (category or module or path):
+                return ""
+            count = index.module_count()
+            if not count or not await asyncio.to_thread(
+                    index.filter_selects_nothing, category, module, path):
+                return ""
+            used = ", ".join(
+                f"{k}={v!r}" for k, v in (("category", category), ("module", module), ("path", path)) if v)
+            return f"Фильтр {used} не отобрал ни одного модуля (без фильтра — {count} модулей)."
 
         return await traced_text(
             audit, "search_code", run,
@@ -189,11 +204,12 @@ def _continuation(shown: int, total: int, offset: int, what: str) -> str:
 
 def format_usages(
     usages: list[Usage], modules: int, hits: int, query: str, status: str = "", offset: int = 0,
+    empty_filter: str = "",
 ) -> str:
     """Сгруппированный список модулей/СКД со строками и числом ссылок."""
     lines = [f'## Использования "{query}": {modules} модулей, {hits} ссылок', ""]
     if not modules:
-        lines.append("Ссылок не найдено.")
+        lines.append(empty_filter or "Ссылок не найдено.")
     for u in usages:
         shown = ", ".join(map(str, u.lines[:MAX_USAGE_LINES]))
         more = f" и ещё {len(u.lines) - MAX_USAGE_LINES}" if len(u.lines) > MAX_USAGE_LINES else ""
@@ -207,7 +223,7 @@ def format_usages(
 def format_search_result(
     matches: list[Match], total: int, query: str, mode: str,
     mask_pii: bool = False, truncated: bool = False, note: str = "", status: str = "",
-    offset: int = 0,
+    offset: int = 0, empty_filter: str = "",
 ) -> str:
     """Форматирует результаты поиска; при mask_pii код маскируется по regex.
 
@@ -224,7 +240,7 @@ def format_search_result(
         "уточните запрос (path/category/module) или шаблон."
     )
     if not total:
-        lines.append("Ничего не найдено.")
+        lines.append(empty_filter or "Ничего не найдено.")
 
     for m in matches:
         if mode in ("smart", "hybrid") and m.score > 0:
