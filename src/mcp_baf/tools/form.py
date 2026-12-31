@@ -90,7 +90,7 @@ def register(
                 try:
                     form = await client.get(endpoint)
                 except OneCError as exc:
-                    http_error = exc
+                    http_error = explain_404(exc, form_name, bool(dump_dir)) or exc
 
             if dump_dir:
                 try:
@@ -103,8 +103,8 @@ def register(
                         # Оба источника упали — возвращаем комбинированную ошибку,
                         # чтобы было видно, почему показать нечего.
                         raise OneCError(
-                            f"fetching form structure from 1C: {http_error} "
-                            f"(dump fallback: {dump_error})"
+                            f"не удалось получить структуру формы: из 1С — {http_error}; "
+                            f"из dump — {dump_error}"
                         ) from http_error
                     # HTTP дал хотя бы имя и заголовок, но обогащение из dump
                     # не сработало — логируем, чтобы пользователь заметил.
@@ -120,7 +120,7 @@ def register(
                     merge_dump_into_form(form, dump_form)
             elif http_error is not None:
                 raise OneCError(
-                    f"fetching form structure from 1C: {http_error}"
+                    f"не удалось получить структуру формы из 1С: {http_error}"
                 ) from http_error
 
             return truncate_output(
@@ -137,6 +137,34 @@ def register(
         )
 
 
+def explain_404(exc: OneCError, form_name: str, has_dump: bool) -> OneCError | None:
+    """Понятная причина 404 расширения: объект или форма. Для других ошибок — None.
+
+    Различаем только по тексту ответа расширения («Object not found» / «Form not
+    found»): client.py пропускает эти фразы и при --mask-pii.
+    """
+    text = str(exc)
+    if "returned status 404" not in text:
+        return None
+    dump_hint = "" if has_dump else ". Форму можно прочитать из выгрузки: запустите сервер с --dump."
+    if "Object not found" in text:
+        return OneCError(
+            "объект не найден в 1С: проверьте object_type и object_name "
+            "(ответ 1С: Object not found)"
+        )
+    if "Form not found" in text:
+        if form_name:
+            return OneCError(
+                f"форма «{form_name}» не найдена у объекта: проверьте form_name "
+                f"(ответ 1С: Form not found){dump_hint}"
+            )
+        return OneCError(
+            "у объекта нет основной формы: укажите form_name одной из его форм "
+            f"(ответ 1С: Form not found){dump_hint}"
+        )
+    return None
+
+
 def form_from_dump(
     dump_dir: str, object_type: str, object_name: str, form_name: str
 ) -> dict[str, Any]:
@@ -145,13 +173,13 @@ def form_from_dump(
     form_name = nfc(form_name)
     form_files = formparser.find_form_files(dump_dir, object_type, object_name)
     if not form_files:
-        raise OneCError(f"no forms found in dump for {object_type}.{object_name}")
+        raise OneCError(f"в dump нет форм для {object_type}.{object_name}")
 
     if form_name:
         if form_name not in form_files:
             available = ", ".join(sorted(form_files))
             raise OneCError(
-                f"form {form_name!r} not found in dump (available: {available})"
+                f"форма «{form_name}» не найдена в dump (доступны: {available})"
             )
         selected = form_name
     else:
@@ -173,13 +201,17 @@ def convert_dump_form(form_name: str, info: formparser.FormInfo) -> dict[str, An
                 "type": formparser.display_type(e.type),
                 "title": e.title,
                 "dataPath": e.data_path,
+                "table": e.table,
                 "events": [
                     {"event": ev.event, "handler": ev.handler} for ev in e.events
                 ],
             }
             for e in info.elements
         ],
-        "commands": [{"name": c.name, "action": c.action} for c in info.commands],
+        "commands": [
+            {"name": c.name, "action": c.action, "actions": c.actions, "call_types": c.call_types}
+            for c in info.commands
+        ],
         "handlers": [
             {"event": h.event, "handler": h.handler} for h in info.handlers
         ],
@@ -245,17 +277,24 @@ def format_form_structure(f: dict[str, Any], mask_pii: bool = False) -> str:
     if elements:
         lines.append("## Элементы формы")
         lines.append("")
-        lines.append("| Имя | Тип | Заголовок | Путь к данным |")
-        lines.append("|-----|-----|-----------|---------------|")
+        # Колонка «Таблица» — только если в форме есть колонки таблиц: формы без таблиц
+        # выводятся как прежде.
+        with_table = any(e.get("table") for e in elements)
+        headers = ["Имя", "Тип", "Заголовок", "Путь к данным"]
+        if with_table:
+            headers.append("Таблица")
+        lines.append("| " + " | ".join(headers) + " |")
+        lines.append("|" + "|".join("-" * (len(h) + 2) for h in headers) + "|")
         for e in elements:
-            lines.append(
-                "| {} | {} | {} | {} |".format(
-                    cell(e.get("name")),
-                    cell(e.get("type")),
-                    cell(e.get("title")),
-                    cell(e.get("dataPath")),
-                )
-            )
+            cells = [
+                cell(e.get("name")),
+                cell(e.get("type")),
+                cell(e.get("title")),
+                cell(e.get("dataPath")),
+            ]
+            if with_table:
+                cells.append(cell(e.get("table")))
+            lines.append("| " + " | ".join(cells) + " |")
         lines.append("")
 
         # События уровня элементов выводятся только если они вообще есть —
@@ -280,8 +319,17 @@ def format_form_structure(f: dict[str, Any], mask_pii: bool = False) -> str:
         lines.append("## Команды формы")
         lines.append("")
         for c in commands:
+            acts = c.get("actions") or []
+            if len(acts) > 1:
+                # callType показываем только при нескольких действиях: он отличает их друг от друга.
+                types = c.get("call_types") or [""] * len(acts)
+                text = "; ".join(
+                    f"{a} ({t})" if t else a for a, t in zip(acts, types)
+                )
+            else:
+                text = c.get("action")
             lines.append(
-                f"- **{cell(c.get('name'))}** → {cell(c.get('action'))}"
+                f"- **{cell(c.get('name'))}** → {cell(text)}"
             )
         lines.append("")
 

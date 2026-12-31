@@ -38,6 +38,28 @@ def test_search_substring_multiple():
     assert len(results) > 5
 
 
+def test_search_exact_segment_first():
+    # «Найти» — сегмент после точки у Массив.Найти; точное совпадение идёт раньше подстрочных.
+    names = [f["name"] for f in bsl.search("Найти")]
+    assert names.index("Массив.Найти") < names.index("СтрНайти")
+    assert names.index("Массив.Найти") == 0
+
+
+def test_search_english_exact_first():
+    names = [f["name"] for f in bsl.search("Find")]
+    assert names[0] == "Массив.Найти"
+
+
+def test_search_same_set_as_substring():
+    # Порядок меняется, но набор результатов совпадает с обычным поиском по подстроке.
+    for q in ("Найти", "find", "Стр", "Массив"):
+        ql = q.lower()
+        plain = [fn for fn in bsl.BUILTIN_FUNCTIONS
+                 if ql in fn["name"].lower() or ql in fn["name_en"].lower()]
+        result = bsl.search(q)
+        assert sorted(f["name"] for f in result) == sorted(f["name"] for f in plain)
+
+
 def test_search_not_found():
     assert bsl.search("НетТакойФункции123") == []
 
