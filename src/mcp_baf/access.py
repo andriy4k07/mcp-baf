@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import difflib
 import re
 import time
 
@@ -227,6 +228,28 @@ class AccessMCP(MCPServer):
             tool.input_schema = schema
         return visible
 
+    async def _unknown_arguments(self, name: str, arguments: dict) -> str:
+        """Текст отказа для ключей вне схемы инструмента; значения в него не попадают."""
+        # super(): схема нужна без фильтра по правам. Без кэша — инструментов
+        # десяток, а кэш пришлось бы сбрасывать при add_tool/remove_tool.
+        tool = next((t for t in await super().list_tools() if t.name == name), None)
+        if tool is None:
+            return ""  # неизвестный инструмент: ошибку сформирует SDK
+        allowed = list(tool.input_schema.get("properties", {}))
+        parts = []
+        for key in arguments:
+            if key in allowed:
+                continue
+            shown = key if len(key) <= 64 else key[:64] + "…"
+            close = difflib.get_close_matches(shown, allowed)
+            parts.append(repr(shown) + (f" (возможно: {', '.join(close)})" if close else ""))
+        if not parts:
+            return ""
+        return (
+            f"Неизвестные аргументы {name}: {', '.join(parts)}. "
+            f"Допустимые параметры: {', '.join(allowed) or 'нет'}."
+        )
+
     async def call_tool(self, name: str, arguments: dict, context: Context | None = None):
         # Каждый вызов — отдельная операция: contextvar переживает вызов в
         # сессии, и без сброса все вызовы делили бы один trace_id.
@@ -258,6 +281,12 @@ class AccessMCP(MCPServer):
             # После сбоя клиент видит только локальные инструменты и HTTP не
             # зовёт; права перепроверяем в фоне, не задерживая локальный вызов.
             self._recheck = asyncio.create_task(self._recheck_access(context))
+        # SDK молча отбрасывает лишние ключи: опечатка в фильтре расширяла бы выборку.
+        # После проверки прав: схема закрытого инструмента не раскрывается.
+        if arguments and (message := await self._unknown_arguments(name, arguments)):
+            async def rejected():
+                raise ToolError(message)
+            return await traced_text(self.access_audit, name, rejected, args={"unknown_arguments": True})
         try:
             return await super().call_tool(name, arguments, context)
         except UnexpectedToolError as exc:
