@@ -61,6 +61,10 @@ class Parser:
         # Вызовы вида Имя(...) без получателя и имена объявленных методов фрагмента.
         self.bare_calls = []
         self.declared = set()
+        # start имени вызова -> границы аргументов в self.tokens (пустой: начало == конец).
+        self.call_arguments = {}
+        # Имя -> объявления (имя, число параметров); альтернативные заголовки тоже.
+        self.signatures = {}
 
     @property
     def current(self):
@@ -249,6 +253,7 @@ class Parser:
                     self.expression()
                 if not self.accept(','):
                     break
+        self.signatures.setdefault(name.text.casefold(), []).append((name, len(parameters)))
         header_end = self.take(')')
         if export := self.accept('export'):
             header_end = export
@@ -313,9 +318,11 @@ class Parser:
                         raise ParseFailure(member, 'Ожидается имя свойства или метода')
                     node = Node('member', node.token, reads=node.reads)
                 elif self.current.kind == '(':
+                    spans = None
                     if node.kind == 'identifier':
                         self.bare_calls.append(node.token)
-                    reads = self.arguments()
+                        spans = self.call_arguments[node.token.start] = []
+                    reads = self.arguments(spans)
                     # Простое имя вызываемого метода не является чтением локальной переменной.
                     node = Node('call', node.token, reads=([] if node.kind == 'identifier' else node.reads) + reads)
                 elif self.accept('['):
@@ -334,16 +341,22 @@ class Parser:
         finally:
             self.depth -= 1
 
-    def arguments(self):
+    def arguments(self, spans=None):
         self.take('(')
         reads = []
         while self.current.kind != ')':
             if self.current.kind == 'eof':
                 raise ParseFailure(self.current, 'Незакрытый список аргументов')
+            start = self.offset
             if self.current.kind != ',':
                 reads += self.expression().reads
-                if self.current.kind == ')':
-                    break
+            if spans is not None:
+                spans.append((start, self.offset))
+            if self.current.kind == ')':
+                break
             self.take(',')
+            # Пропущенный последний аргумент: F(А,) — это два аргумента.
+            if spans is not None and self.current.kind == ')':
+                spans.append((self.offset, self.offset))
         self.take(')')
         return reads
